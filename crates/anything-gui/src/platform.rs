@@ -7,6 +7,11 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
+/// There is one clipboard: the tests that put things on it, here and in
+/// `cutclip`, do so one after the other.
+#[cfg(test)]
+pub(crate) static CLIPBOARD_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The key that makes a shortcut inside the window, as it is called here.
 pub const CMD: &str = if cfg!(target_os = "macos") {
     "Cmd"
@@ -491,7 +496,7 @@ pub fn copy_files(paths: &[String]) -> Result<usize, String> {
         });
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    crate::fileclip::offer(&existing)?;
+    crate::fileclip::offer(&existing, false)?;
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     {
         let failed = |e: arboard::Error| {
@@ -1090,6 +1095,7 @@ mod tests {
             eprintln!("no clipboard here: not tested");
             return;
         }
+        let _alone = CLIPBOARD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().canonicalize().unwrap();
         let first = root.join("one file.txt");
