@@ -2072,6 +2072,7 @@ impl AnythingApp {
                     .desired_width(f32::INFINITY);
                 let output = edit.show(ui);
                 self.search_box = Some(output.response.response.rect);
+                crate::text_input::context_menu(ui, &output);
                 if output.response.response.changed() {
                     changed = true;
                 }
@@ -2936,6 +2937,7 @@ impl AnythingApp {
                 .id(id)
                 .desired_width(f32::INFINITY)
                 .show(ui);
+            crate::text_input::context_menu(ui, &output);
             if std::mem::take(&mut renaming.fresh) {
                 output.response.response.request_focus();
                 let marked = name_without_extension(&renaming.name, renaming.item.is_dir);

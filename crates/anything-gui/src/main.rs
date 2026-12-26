@@ -21,6 +21,7 @@ mod renderer;
 mod results;
 mod selection;
 mod settings;
+mod text_input;
 mod theme;
 mod update;
 mod workers;
