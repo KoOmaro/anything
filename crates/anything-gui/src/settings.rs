@@ -773,11 +773,12 @@ impl SettingsDialog {
                 self.picker.open(ctx, CHOOSE_TO_INDEX, None);
             }
             let add_typed = ui.button("Add").clicked();
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.new_root)
-                    .hint_text("or type a folder path")
-                    .desired_width(f32::INFINITY),
-            );
+            let edit_output = egui::TextEdit::singleline(&mut self.new_root)
+                .hint_text("or type a folder path")
+                .desired_width(f32::INFINITY)
+                .show(ui);
+            crate::text_input::context_menu(ui, &edit_output);
+            let edit = edit_output.response;
             let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (add_typed || entered) && !self.new_root.trim().is_empty() {
                 let path = self.new_root.clone();
@@ -892,11 +893,12 @@ impl SettingsDialog {
                 self.exclude_picker.open(ctx, CHOOSE_TO_EXCLUDE, start);
             }
             let exclude_typed = ui.button("Exclude").clicked();
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.new_excluded)
-                    .hint_text("or type a folder path")
-                    .desired_width(f32::INFINITY),
-            );
+            let edit_output = egui::TextEdit::singleline(&mut self.new_excluded)
+                .hint_text("or type a folder path")
+                .desired_width(f32::INFINITY)
+                .show(ui);
+            crate::text_input::context_menu(ui, &edit_output);
+            let edit = edit_output.response;
             let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (exclude_typed || entered) && !self.new_excluded.trim().is_empty() {
                 let path = self.new_excluded.clone();
@@ -1002,12 +1004,12 @@ impl SettingsDialog {
     fn exclusions_section(&mut self, ui: &mut Ui, palette: &Palette) {
         section_title(ui, "What to leave out");
         ui.label("Skip files and folders matching (one pattern per line)");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.excludes)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY)
-                .font(egui::TextStyle::Monospace),
-        );
+        let excludes_output = egui::TextEdit::multiline(&mut self.excludes)
+            .desired_rows(4)
+            .desired_width(f32::INFINITY)
+            .font(egui::TextStyle::Monospace)
+            .show(ui);
+        crate::text_input::context_menu(ui, &excludes_output);
         ui.label(
             RichText::new(
                 "A name such as node_modules or *.tmp matches anywhere; \
@@ -1396,11 +1398,12 @@ impl SettingsDialog {
             let filter = &mut self.filters[i];
             ui.push_id(("filter", i), |ui| {
                 ui.horizontal(|ui| {
-                    let name = ui.add(
-                        egui::TextEdit::singleline(&mut filter.name)
-                            .hint_text("Name")
-                            .desired_width(130.0),
-                    );
+                    let name_output = egui::TextEdit::singleline(&mut filter.name)
+                        .hint_text("Name")
+                        .desired_width(130.0)
+                        .show(ui);
+                    crate::text_input::context_menu(ui, &name_output);
+                    let name = name_output.response;
                     if name_new && i + 1 == count {
                         name.request_focus();
                         name.scroll_to_me(None);
@@ -1410,15 +1413,12 @@ impl SettingsDialog {
                     let buttons = REMOVE_WIDTH + 2.0 * arrow + 3.0 * ui.spacing().item_spacing.x;
                     // The size of the whole field, its frame included: a
                     // row that is wider than the page makes the page wider.
-                    ui.add_sized(
-                        [
-                            (ui.available_width() - buttons).max(60.0),
-                            ui.spacing().interact_size.y,
-                        ],
-                        egui::TextEdit::singleline(&mut filter.search)
-                            .hint_text("What it lets through, such as ext:mp4;mkv")
-                            .font(egui::TextStyle::Monospace),
-                    );
+                    let search_output = egui::TextEdit::singleline(&mut filter.search)
+                        .hint_text("What it lets through, such as ext:mp4;mkv")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width((ui.available_width() - buttons).max(60.0))
+                        .show(ui);
+                    crate::text_input::context_menu(ui, &search_output);
                     if ui
                         .add_enabled_ui(i > 0, |ui| {
                             icons::symbol_button(ui, Symbol::Up, arrow, false)
@@ -1685,11 +1685,12 @@ impl Welcome {
             ui.allocate_ui(egui::vec2(380.0, 28.0), |ui| {
                 ui.horizontal(|ui| {
                     let add = ui.button("Add").clicked();
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.path)
-                            .hint_text("or type a folder path")
-                            .desired_width(f32::INFINITY),
-                    );
+                    let edit_output = egui::TextEdit::singleline(&mut self.path)
+                        .hint_text("or type a folder path")
+                        .desired_width(f32::INFINITY)
+                        .show(ui);
+                    crate::text_input::context_menu(ui, &edit_output);
+                    let edit = edit_output.response;
                     let entered =
                         edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (add || entered) && !self.path.trim().is_empty() {
