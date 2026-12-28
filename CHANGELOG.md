@@ -7,6 +7,10 @@
   document that was just being read counted as unreadable until it
   changed. Now another worker is given it once more. A document that
   crashes the worker by itself is still tried only once.
+- **An update of the AppImage no longer fails now and then with "Text file
+  busy".** The new version is asked for its version right after it was
+  written, and for an instant that could be refused when Anything started a
+  worker at the same moment. Now it is asked again.
 - **For programs that are built on `anything-core`** — nothing changes
   for Anything itself:
   - **A program that cannot start itself again can read documents in a
