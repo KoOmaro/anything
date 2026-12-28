@@ -14,7 +14,7 @@ use anything_core::content::ContentPlan;
 use anything_core::engine::Engine;
 use anything_core::filetypes::{self, Category, ContentKind};
 use anything_core::ocr::{PageText, UNITS};
-use anything_core::pageview::{self, Needle, PageViewer, Spot};
+use anything_core::pageview::{self, current_spot, marks, Marks, PageViewer};
 use anything_core::query::SearchOptions;
 use anything_core::search::Preview;
 use anything_core::table::ContentState;
@@ -37,8 +37,6 @@ const MAX_MATCHES: usize = 10_000;
 const PART_BYTES: usize = 96 << 10;
 /// Larger files are not drawn as pages.
 const MAX_PAGED_BYTES: u64 = 1 << 30;
-/// Different things found on one page that are looked for on its picture.
-const MAX_NEEDLES: usize = 64;
 /// A page is drawn anew for a pane this much wider or narrower,
 const REDRAW_AT: f32 = 0.12;
 /// once the pane has kept its width for this long.
@@ -130,14 +128,6 @@ struct Shown {
     drawn: Drawn,
     /// Where the matches are; `None` until the text is there to tell.
     marks: Option<Marks>,
-}
-
-/// Where the matches of the query are on a page.
-struct Marks {
-    spots: Vec<Spot>,
-    /// For every match of the text that is on the page, in the order of
-    /// the text: its number among all matches, and which needle it is.
-    matches: Vec<(usize, usize)>,
 }
 
 /// The selected file as pages: a PDF, or a picture.
@@ -927,81 +917,6 @@ fn draw_page(
     })
 }
 
-/// The letters of a match as they are compared.
-fn fold(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-/// Where the matches that the text has on `page` (counted from 0) are
-/// written on it.
-fn marks(preview: &Preview, page: u32, words: &PageText) -> Marks {
-    let text = &preview.text;
-    let range = preview.page_range(page as usize + 1);
-    let first = preview
-        .highlights
-        .partition_point(|&(_, end)| end <= range.start);
-    let mut needles: Vec<Needle> = Vec::new();
-    let mut folded: Vec<String> = Vec::new();
-    let mut matches = Vec::new();
-    for (number, &(start, end)) in preview.highlights.iter().enumerate().skip(first) {
-        if start >= range.end {
-            break;
-        }
-        let (start, end) = (start.max(range.start), end.min(range.end));
-        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
-            continue;
-        }
-        let needle = Needle::at(text, start..end);
-        let letters = fold(needle.text);
-        let known = needles
-            .iter()
-            .zip(&folded)
-            .position(|(known, known_letters)| {
-                (known.starts_word, known.ends_word) == (needle.starts_word, needle.ends_word)
-                    && *known_letters == letters
-            });
-        let index = match known {
-            Some(index) => index,
-            None if needles.len() < MAX_NEEDLES => {
-                needles.push(needle);
-                folded.push(letters);
-                needles.len() - 1
-            }
-            None => continue,
-        };
-        matches.push((number, index));
-    }
-    Marks {
-        spots: pageview::locate(words, &needles),
-        matches,
-    }
-}
-
-/// The place that shows match number `current` of the text, if it is on
-/// this page: the first match of a word is its first place, and so on.
-fn current_spot(marks: &Marks, current: usize) -> Option<usize> {
-    let at = marks
-        .matches
-        .iter()
-        .position(|&(number, _)| number == current)?;
-    let needle = marks.matches[at].1;
-    let nth = marks.matches[..at]
-        .iter()
-        .filter(|&&(_, n)| n == needle)
-        .count();
-    let places: Vec<usize> = marks
-        .spots
-        .iter()
-        .enumerate()
-        .filter(|(_, spot)| spot.needle == needle)
-        .map(|(index, _)| index)
-        .collect();
-    places.get(nth).or(places.last()).copied()
-}
-
 fn describe(row: &RowInfo) -> &'static str {
     if row.info.is_dir {
         return "Folder";
@@ -1115,7 +1030,6 @@ fn part_job(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anything_core::ocr::Word;
 
     #[test]
     fn parts_cover_the_text_and_break_at_lines() {
@@ -1166,98 +1080,6 @@ mod tests {
         assert_eq!(job.text, "three four");
         assert_eq!(job.sections.len(), 2);
         assert_eq!(job.sections[1].format.background, palette.current_match_bg);
-    }
-
-    /// A page of words, each 500 wide, one line each `per_line` words.
-    fn words(text: &str, per_line: usize) -> PageText {
-        let all: Vec<&str> = text.split_whitespace().collect();
-        PageText {
-            lines: all
-                .chunks(per_line)
-                .enumerate()
-                .map(|(line, words)| {
-                    words
-                        .iter()
-                        .enumerate()
-                        .map(|(i, word)| Word {
-                            text: word.to_string(),
-                            rect: [i as u16 * 600, line as u16 * 300, 500, 200],
-                        })
-                        .collect()
-                })
-                .collect(),
-        }
-    }
-
-    /// The text of a document of two pages and the matches of `needle` in
-    /// it, as a search for the word would report them.
-    fn preview(needle: &str) -> Preview {
-        let first = "The otter ledger lists every otter of the river";
-        let second = "No other Otter was seen; the otters left";
-        let text = format!("{first}\n{second}");
-        let lower = text.to_lowercase();
-        let mut highlights = Vec::new();
-        let mut from = 0;
-        while let Some(at) = lower[from..].find(needle) {
-            let (start, end) = (from + at, from + at + needle.len());
-            let bounded = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
-            if bounded(lower[..start].chars().next_back()) && bounded(lower[end..].chars().next()) {
-                highlights.push((start, end));
-            }
-            from = end;
-        }
-        Preview {
-            text,
-            highlights,
-            truncated: false,
-            page_starts: vec![first.len() + 1],
-        }
-    }
-
-    #[test]
-    fn matches_are_marked_on_the_page_they_are_on() {
-        let preview = preview("otter");
-        // "otter" twice on the first page, once on the second ("otters" and
-        // "other" are other words).
-        assert_eq!(preview.highlights.len(), 3);
-        let first = words("The otter ledger lists every otter of the river", 4);
-        let on_first = marks(&preview, 0, &first);
-        assert_eq!(on_first.matches, [(0, 0), (1, 0)]);
-        assert_eq!(on_first.spots.len(), 2);
-        assert_eq!(on_first.spots[0].boxes, [[600, 0, 500, 200]]);
-        assert_eq!(on_first.spots[1].boxes, [[600, 300, 500, 200]]);
-        // The current match is the place with the same number on its page.
-        assert_eq!(current_spot(&on_first, 0), Some(0));
-        assert_eq!(current_spot(&on_first, 1), Some(1));
-        assert_eq!(current_spot(&on_first, 2), None);
-
-        let second = words("No other Otter was seen; the otters left", 4);
-        let on_second = marks(&preview, 1, &second);
-        assert_eq!(on_second.matches, [(2, 0)]);
-        assert_eq!(on_second.spots.len(), 1);
-        assert_eq!(on_second.spots[0].boxes, [[1200, 0, 500, 200]]);
-        assert_eq!(current_spot(&on_second, 2), Some(0));
-        assert_eq!(current_spot(&on_second, 0), None);
-
-        // A page beyond the text has nothing to mark, and neither has a
-        // page without words.
-        assert!(marks(&preview, 7, &first).spots.is_empty());
-        let blank = marks(&preview, 0, &PageText::default());
-        assert!(blank.spots.is_empty());
-        assert_eq!(current_spot(&blank, 0), None);
-    }
-
-    #[test]
-    fn a_place_missing_on_the_page_does_not_shift_the_others() {
-        // The text knows two matches on the page, its picture only one
-        // (say, the other is in a part that was not recognised).
-        let preview = preview("otter");
-        let page = words("The otter ledger lists every beaver of the river", 4);
-        let marks = marks(&preview, 0, &page);
-        assert_eq!(marks.spots.len(), 1);
-        assert_eq!(current_spot(&marks, 0), Some(0));
-        // The second match is shown at the last place there is.
-        assert_eq!(current_spot(&marks, 1), Some(0));
     }
 
     #[test]

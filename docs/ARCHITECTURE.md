@@ -538,7 +538,15 @@ programs begins with `anything_core::worker::run_if_worker()`). The parent
 sends requests over stdin/stdout, enforces a time limit that grows with the
 file size, and starts a new worker when one crashes or is killed. A file
 that cannot be read is recorded as such and not tried again until it
-changes.
+changes. A worker that is killed *from outside* — by a system that is short
+of memory — says nothing about the file: another worker is given it once
+more before it counts as unreadable.
+
+A program that cannot be started a second time brings a small one of its
+own: `worker::run` is what `run_if_worker` does once it has seen the
+argument, and `WorkerClient::new` takes the path of any program that calls
+it. That is how the app for Android reads documents. There a worker may use
+1.5 GB, and is the first to go when memory is short.
 
 The text of a PDF keeps its pages apart (a form feed between them, as
 `pdftotext` writes it), which is what lets a match say which page it is on.
@@ -597,7 +605,11 @@ a document — so the engine has a second lane for it.
   row moves from `Scanned` to `Indexed` — after the commit, as always.
   Commits are spaced out while only this lane is at work.
 - **Isolation.** Drawing and recognising run in the worker process like
-  every other parser, one page per request with its own time limit.
+  every other parser, one page per request with its own time limit. A
+  recogniser that the program brought along (`HostRecognizer`) can only be
+  called in the program itself: for it the worker draws the page or decodes
+  the picture and sends that back, so that nothing of the file is parsed
+  outside the worker.
 
 Without a recogniser the lane simply stays empty: scans keep their `Scanned`
 mark, and the engine looks for a recogniser again every two minutes while
@@ -831,8 +843,9 @@ The window is an immediate-mode egui application.
   `subclasses`, and the programs for a kind from `mimeapps.list` and
   `mimeinfo.cache`, in the order the specification gives them. On macOS
   the system is asked; Windows only has a dialog to show.
-- `moving.rs` — files that are cut and pasted into another folder. It
-  knows nothing of the window: `plan` looks at what would happen (what
+- `moving.rs` in `anything-core` — files that are moved into another
+  folder: those that are cut and pasted here, and those that are moved in
+  the app for Android. It knows nothing of the window: `plan` looks at what would happen (what
   is in the folder already, what is gone, a folder into itself, names
   that are taken) and `carry_out` does it, with the answer to the one
   question a taken name asks. Nothing is written over: a file that
@@ -1242,7 +1255,7 @@ takes notes.
   machine has no desktop, hence no clipboard: there the clipboard test
   says so and passes. With a display — `Xvfb` will do — it runs.)
 - Moving what was cut is tested with real files in a folder of the
-  test's own (`moving.rs`): every answer to a taken name, the order in
+  test's own (`moving.rs` in `anything-core`): every answer to a taken name, the order in
   which a file is replaced, a copy that breaks off half-way. The way to
   another drive is tested twice: by calling the copying itself, and, on
   Linux where `/dev/shm` is another file system than the one for

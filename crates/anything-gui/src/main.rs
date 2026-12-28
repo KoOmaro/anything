@@ -12,7 +12,6 @@ mod dragout;
 mod fileclip;
 mod help;
 mod icons;
-mod moving;
 mod openpage;
 mod openwith;
 mod platform;

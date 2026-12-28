@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use anything_core::engine::{Engine, Status, WatchStatus};
 use anything_core::filters::{self, Filter};
 use anything_core::fuzzy::Correction;
+use anything_core::moving::{self, Answer};
 use anything_core::ocr;
-use anything_core::query::{Now, SearchMode, SearchOptions};
+use anything_core::query::{search_in, Now, SearchMode, SearchOptions};
 use anything_core::search::{SearchError, SearchRequest, SearchResults, SortKey, Suggestion};
 use anything_core::table::split_path;
 use anything_core::text::format_count;
@@ -21,7 +22,6 @@ use crate::desktop::{Activation, Command, Desktop};
 use crate::dragout::{DragOut, Ended, Feedback};
 use crate::help::Help;
 use crate::icons::{self, Symbol};
-use crate::moving::{self, Answer};
 use crate::openwith::{self, Program};
 use crate::platform;
 use crate::preview::{PreviewAction, PreviewPane};
@@ -3470,25 +3470,6 @@ fn corrections_notice(ui: &mut Ui, corrections: &[Correction], palette: &Palette
     });
     ui.add_space(2.0);
     ui.separator();
-}
-
-/// The search for what is in this folder, ready for more to be typed
-/// after it. `None` for a folder whose name cannot be written in a
-/// search: quotes keep a path together, and so one cannot be part of it.
-fn search_in(folder: &str) -> Option<String> {
-    if folder.is_empty() || folder.contains('"') {
-        return None;
-    }
-    // Quotes where anything in the path could be taken for more than part
-    // of a path: a space ends a word, `;` begins another folder.
-    let plain = folder
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':' | '~'));
-    Some(if plain {
-        format!("in:{folder} ")
-    } else {
-        format!("in:\"{folder}\" ")
-    })
 }
 
 /// The one folder that this search looks in, if it names one by its whole
