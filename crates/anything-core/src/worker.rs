@@ -918,12 +918,13 @@ mod tests {
     #[cfg(unix)]
     fn script(dir: &Path, first: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
+        let text = dir.join("worker.txt");
         let exe = dir.join("worker.sh");
         let marker = dir.join("started");
         // No scanned pages, and the text: 8 bytes.
         let answer = r"\247ANY\0\010\0\0\0\0\0\0\0read";
         std::fs::write(
-            &exe,
+            &text,
             format!(
                 "#!/bin/sh\nif [ ! -e '{0}' ]; then : > '{0}'; head -c 4 > /dev/null; {first}; fi\n\
                  while [ \"$(head -c 4 | wc -c)\" -eq 4 ]; do printf '{answer}'; sleep 0.2; done\n",
@@ -931,6 +932,11 @@ mod tests {
             ),
         )
         .unwrap();
+        // Another process makes the program: a test that starts one at the
+        // same moment hands every open file on to it for an instant, and
+        // what is still open for writing cannot be run.
+        let copied = Command::new("cp").arg(&text).arg(&exe).status().unwrap();
+        assert!(copied.success());
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         exe
     }
