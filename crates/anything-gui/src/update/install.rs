@@ -421,12 +421,27 @@ fn says_version(
     version: Version,
     environment: &[(&str, &str)],
 ) -> Result<(), String> {
-    let output = Command::new(program)
-        .arg("--version")
-        .envs(environment.iter().copied())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("the new version does not start ({e})"))?;
+    // It was written a moment ago. A process that was started meanwhile, a
+    // worker for example, has every open file of this program for an
+    // instant, and what is open for writing somewhere cannot be run.
+    let begun = std::time::Instant::now();
+    let output = loop {
+        let answer = Command::new(program)
+            .arg("--version")
+            .envs(environment.iter().copied())
+            .stdin(Stdio::null())
+            .output();
+        match answer {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && begun.elapsed() < std::time::Duration::from_secs(5) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            answer => break answer,
+        }
+    }
+    .map_err(|e| format!("the new version does not start ({e})"))?;
     let said = String::from_utf8_lossy(&output.stdout);
     let said = said.trim();
     if !output.status.success() || said != format!("anything {version}") {
@@ -730,8 +745,17 @@ mod tests {
         use super::super::*;
         use std::os::unix::fs::PermissionsExt;
 
+        /// Another process writes it: what this one has open for writing, a
+        /// program that another test starts has open for an instant too, and
+        /// until then it cannot be run.
         fn executable(path: &Path, script: &str) {
-            std::fs::write(path, script).unwrap();
+            let written = Command::new("sh")
+                .args(["-c", "printf %s \"$1\" > \"$0\""])
+                .arg(path)
+                .arg(script)
+                .status()
+                .unwrap();
+            assert!(written.success());
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
@@ -1046,6 +1070,23 @@ mod tests {
         }
 
         #[test]
+        fn a_new_version_that_is_still_open_somewhere_is_waited_for() {
+            let tmp = tempfile::tempdir().unwrap();
+            let new = image(&tmp.path().join("Anything.AppImage"), "2.0.0");
+            // Open for writing, as in a process that is just being started.
+            let open = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&new.path)
+                .unwrap();
+            let closing = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(open);
+            });
+            says_version(&new.path, Version(2, 0, 0), &[]).unwrap();
+            closing.join().unwrap();
+        }
+
+        #[test]
         fn an_image_is_asked_the_way_this_one_was_started() {
             let tmp = tempfile::tempdir().unwrap();
             let mut old = image(&tmp.path().join("Anything.AppImage"), "1.0.0");
@@ -1202,8 +1243,17 @@ mod tests {
         use super::super::*;
         use std::os::unix::fs::PermissionsExt;
 
+        /// Another process writes it: what this one has open for writing, a
+        /// program that another test starts has open for an instant too, and
+        /// until then it cannot be run.
         fn executable(path: &Path, script: &str) {
-            std::fs::write(path, script).unwrap();
+            let written = Command::new("sh")
+                .args(["-c", "printf %s \"$1\" > \"$0\""])
+                .arg(path)
+                .arg(script)
+                .status()
+                .unwrap();
+            assert!(written.success());
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
