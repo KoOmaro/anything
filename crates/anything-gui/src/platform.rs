@@ -7,6 +7,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
+use anything_core::moving;
+
 /// There is one clipboard: the tests that put things on it, here and in
 /// `cutclip`, do so one after the other.
 #[cfg(test)]
@@ -534,7 +536,7 @@ pub fn move_to_trash(paths: &[String]) -> Trashed {
     let mut outcome = Trashed::default();
     // What was moved itself; what lay inside it went along.
     let mut gone: HashSet<&Path> = HashSet::new();
-    for path in outermost(paths) {
+    for path in moving::outermost(paths) {
         // A link goes to the trash itself, not what it points to; one that
         // points nowhere exists all the same.
         if std::fs::symlink_metadata(path).is_err() {
@@ -643,23 +645,6 @@ fn last_put_away<'a>(
         .max_by_key(|item| item.time_deleted)
 }
 
-/// These paths, each once, without the ones that lie inside another of
-/// them: a folder takes what is in it along, so that is not to be moved a
-/// second time. (By the folders above each path, and not each against
-/// each: there may be very many.)
-pub(crate) fn outermost(paths: &[String]) -> Vec<&String> {
-    let all: HashSet<&Path> = paths.iter().map(Path::new).collect();
-    let mut seen: HashSet<&Path> = HashSet::new();
-    let mut left = Vec::new();
-    for path in paths {
-        let place = Path::new(path);
-        if !place.ancestors().skip(1).any(|above| all.contains(above)) && seen.insert(place) {
-            left.push(path);
-        }
-    }
-    left
-}
-
 /// `file://` URI for an absolute path (percent-encoded).
 pub fn file_uri(path: &str) -> String {
     let mut uri = String::from("file://");
@@ -722,42 +707,6 @@ mod tests {
     fn uris_are_percent_encoded() {
         assert_eq!(file_uri("/home/me/a b.txt"), "file:///home/me/a%20b.txt");
         assert_eq!(file_uri("/tmp/é#1.pdf"), "file:///tmp/%C3%A9%231.pdf");
-    }
-
-    #[test]
-    fn what_lies_inside_a_folder_goes_with_the_folder() {
-        let paths: Vec<String> = [
-            "/home/me/docs/a.txt",
-            "/home/me/docs",
-            "/home/me/docs/deep/b.txt",
-            "/home/me/docs-old/c.txt",
-            "/home/me/notes.txt",
-        ]
-        .map(String::from)
-        .to_vec();
-        assert_eq!(
-            outermost(&paths),
-            [
-                "/home/me/docs",
-                "/home/me/docs-old/c.txt",
-                "/home/me/notes.txt"
-            ]
-        );
-        // The same path twice is one thing to move, and no reason to drop
-        // it; however it is written.
-        let twice = ["/a/b", "/a/b", "/a/b/"].map(String::from);
-        assert_eq!(outermost(&twice), ["/a/b"]);
-        assert!(outermost(&[]).is_empty());
-        // Many at once, in no time: every file of a large folder, and the
-        // folder.
-        let mut many: Vec<String> = (0..200_000)
-            .map(|number| format!("/home/me/photos/{}/img-{number}.jpg", number % 500))
-            .collect();
-        many.push("/home/me/photos/7".to_string());
-        let started = std::time::Instant::now();
-        let left = outermost(&many);
-        assert_eq!(left.len(), 200_000 - 400 + 1);
-        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

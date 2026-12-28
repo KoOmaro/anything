@@ -807,6 +807,25 @@ fn inside(value: &RawWord) -> Clauses {
     clauses
 }
 
+/// The search for what is in this folder, ready for more to be typed
+/// after it. `None` for a folder whose name cannot be written in a
+/// search: quotes keep a path together, and so one cannot be part of it.
+pub fn search_in(folder: &str) -> Option<String> {
+    if folder.is_empty() || folder.contains('"') {
+        return None;
+    }
+    // Quotes where anything in the path could be taken for more than part
+    // of a path: a space ends a word, `;` begins another folder.
+    let plain = folder
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':' | '~'));
+    Some(if plain {
+        format!("in:{folder} ")
+    } else {
+        format!("in:\"{folder}\" ")
+    })
+}
+
 /// A search as it was written before `in:` said where to look: `folder:`
 /// with a path after it (`folder:/mnt/video`, `folder:~/a;!~/a/tmp`) meant
 /// what is in that folder, which is `in:` with the same path now. Returns

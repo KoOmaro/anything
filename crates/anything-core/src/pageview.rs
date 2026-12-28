@@ -19,6 +19,7 @@ use pdf_oxide::rendering::{render_page, RenderOptions};
 use crate::extract::{panic_message, ExtractError};
 use crate::ocr::picture::{self, OpenPdf};
 use crate::ocr::{PageText, Word, UNITS};
+use crate::search::Preview;
 use crate::worker::WorkerClient;
 
 /// No page is drawn larger than this, whatever is asked for.
@@ -34,6 +35,8 @@ const WORD_GAP: f32 = 0.2;
 const MAX_WORDS: usize = 50_000;
 /// More places than this are not shown on one page.
 const MAX_SPOTS: usize = 2_000;
+/// Different things found on one page that are looked for on its picture.
+const MAX_NEEDLES: usize = 64;
 /// Time allowed for drawing one page.
 const DRAW_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -736,9 +739,177 @@ fn same_place(a: &[[u16; 4]], b: &[[u16; 4]]) -> bool {
             .all(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= NEAR))
 }
 
+/// Where the matches of the query are on a page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Marks {
+    pub spots: Vec<Spot>,
+    /// For every match of the text that is on the page, in the order of
+    /// the text: its number among all matches, and which needle it is.
+    pub matches: Vec<(usize, usize)>,
+}
+
+/// Where the matches that the text has on `page` (counted from 0) are
+/// written on it.
+pub fn marks(preview: &Preview, page: u32, words: &PageText) -> Marks {
+    let text = &preview.text;
+    let range = preview.page_range(page as usize + 1);
+    let first = preview
+        .highlights
+        .partition_point(|&(_, end)| end <= range.start);
+    let mut needles: Vec<Needle> = Vec::new();
+    let mut known_letters: Vec<String> = Vec::new();
+    let mut matches = Vec::new();
+    for (number, &(start, end)) in preview.highlights.iter().enumerate().skip(first) {
+        if start >= range.end {
+            break;
+        }
+        let (start, end) = (start.max(range.start), end.min(range.end));
+        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        let needle = Needle::at(text, start..end);
+        let letters: String = folded(needle.text).collect();
+        let known = needles
+            .iter()
+            .zip(&known_letters)
+            .position(|(known, its_letters)| {
+                (known.starts_word, known.ends_word) == (needle.starts_word, needle.ends_word)
+                    && *its_letters == letters
+            });
+        let index = match known {
+            Some(index) => index,
+            None if needles.len() < MAX_NEEDLES => {
+                needles.push(needle);
+                known_letters.push(letters);
+                needles.len() - 1
+            }
+            None => continue,
+        };
+        matches.push((number, index));
+    }
+    Marks {
+        spots: locate(words, &needles),
+        matches,
+    }
+}
+
+/// The place that shows match number `current` of the text, if it is on
+/// this page: the first match of a word is its first place, and so on.
+pub fn current_spot(marks: &Marks, current: usize) -> Option<usize> {
+    let at = marks
+        .matches
+        .iter()
+        .position(|&(number, _)| number == current)?;
+    let needle = marks.matches[at].1;
+    let nth = marks.matches[..at]
+        .iter()
+        .filter(|&&(_, n)| n == needle)
+        .count();
+    let places: Vec<usize> = marks
+        .spots
+        .iter()
+        .enumerate()
+        .filter(|(_, spot)| spot.needle == needle)
+        .map(|(index, _)| index)
+        .collect();
+    places.get(nth).or(places.last()).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page of words, each 500 wide, one line each `per_line` words.
+    fn words(text: &str, per_line: usize) -> PageText {
+        let all: Vec<&str> = text.split_whitespace().collect();
+        PageText {
+            lines: all
+                .chunks(per_line)
+                .enumerate()
+                .map(|(line, words)| {
+                    words
+                        .iter()
+                        .enumerate()
+                        .map(|(i, word)| Word {
+                            text: word.to_string(),
+                            rect: [i as u16 * 600, line as u16 * 300, 500, 200],
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }
+
+    /// The text of a document of two pages and the matches of `needle` in
+    /// it, as a search for the word would report them.
+    fn preview(needle: &str) -> Preview {
+        let first = "The otter ledger lists every otter of the river";
+        let second = "No other Otter was seen; the otters left";
+        let text = format!("{first}\n{second}");
+        let lower = text.to_lowercase();
+        let mut highlights = Vec::new();
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(needle) {
+            let (start, end) = (from + at, from + at + needle.len());
+            let bounded = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
+            if bounded(lower[..start].chars().next_back()) && bounded(lower[end..].chars().next()) {
+                highlights.push((start, end));
+            }
+            from = end;
+        }
+        Preview {
+            text,
+            highlights,
+            truncated: false,
+            page_starts: vec![first.len() + 1],
+        }
+    }
+
+    #[test]
+    fn matches_are_marked_on_the_page_they_are_on() {
+        let preview = preview("otter");
+        // "otter" twice on the first page, once on the second ("otters" and
+        // "other" are other words).
+        assert_eq!(preview.highlights.len(), 3);
+        let first = words("The otter ledger lists every otter of the river", 4);
+        let on_first = marks(&preview, 0, &first);
+        assert_eq!(on_first.matches, [(0, 0), (1, 0)]);
+        assert_eq!(on_first.spots.len(), 2);
+        assert_eq!(on_first.spots[0].boxes, [[600, 0, 500, 200]]);
+        assert_eq!(on_first.spots[1].boxes, [[600, 300, 500, 200]]);
+        // The current match is the place with the same number on its page.
+        assert_eq!(current_spot(&on_first, 0), Some(0));
+        assert_eq!(current_spot(&on_first, 1), Some(1));
+        assert_eq!(current_spot(&on_first, 2), None);
+
+        let second = words("No other Otter was seen; the otters left", 4);
+        let on_second = marks(&preview, 1, &second);
+        assert_eq!(on_second.matches, [(2, 0)]);
+        assert_eq!(on_second.spots.len(), 1);
+        assert_eq!(on_second.spots[0].boxes, [[1200, 0, 500, 200]]);
+        assert_eq!(current_spot(&on_second, 2), Some(0));
+        assert_eq!(current_spot(&on_second, 0), None);
+
+        // A page beyond the text has nothing to mark, and neither has a
+        // page without words.
+        assert!(marks(&preview, 7, &first).spots.is_empty());
+        let blank = marks(&preview, 0, &PageText::default());
+        assert!(blank.spots.is_empty());
+        assert_eq!(current_spot(&blank, 0), None);
+    }
+
+    #[test]
+    fn a_place_missing_on_the_page_does_not_shift_the_others() {
+        // The text knows two matches on the page, its picture only one
+        // (say, the other is in a part that was not recognised).
+        let preview = preview("otter");
+        let page = words("The otter ledger lists every beaver of the river", 4);
+        let marks = marks(&preview, 0, &page);
+        assert_eq!(marks.spots.len(), 1);
+        assert_eq!(current_spot(&marks, 0), Some(0));
+        // The second match is shown at the last place there is.
+        assert_eq!(current_spot(&marks, 1), Some(0));
+    }
 
     fn word(text: &str, left: u16, top: u16, width: u16) -> Word {
         Word {

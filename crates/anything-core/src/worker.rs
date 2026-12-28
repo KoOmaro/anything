@@ -15,18 +15,25 @@
 //! a page of an arbitrary PDF and decoding an arbitrary picture are no
 //! safer than parsing one, and a page that takes forever is cut short the
 //! same way. So is drawing a page for the preview (see [`crate::pageview`]).
+//! A recogniser that the program around the engine brings along cannot be
+//! reached from the worker: for that one, the worker makes the picture and
+//! the program's own process has it read.
+//!
+//! A program that cannot be started a second time, as an app for Android
+//! cannot, brings a small one along that does nothing but [`run`].
 
 use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError};
 
 use crate::extract::{extract_document, panic_message, ExtractError, ExtractOptions, Extracted};
 use crate::filetypes::ContentKind;
-use crate::ocr::{picture, PageText, RecognizedPage, Recognizer};
+use crate::ocr::picture::{self, Gray};
+use crate::ocr::{PageText, RecognizedPage, Recognizer};
 use crate::pageview::{self, PageView};
 
 /// First command-line argument that turns the executable into a worker.
@@ -48,6 +55,8 @@ const MAX_REQUEST: usize = 1 << 20;
 const OP_RECOGNIZE: u8 = 0x80;
 /// Operation code for drawing a page.
 const OP_VIEW: u8 = 0x81;
+/// Operation code for a page as the picture a recogniser is given.
+const OP_PICTURE: u8 = 0x82;
 
 /// Fixed part of a request: operation, a number, length of the extra data.
 const REQUEST_HEAD: usize = 1 + 8 + 4;
@@ -66,9 +75,15 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Call this first thing in `main`.
 pub fn run_if_worker() {
     let mut args = std::env::args_os();
-    if args.nth(1).as_deref() != Some(std::ffi::OsStr::new(WORKER_ARG)) {
-        return;
+    if args.nth(1).as_deref() == Some(std::ffi::OsStr::new(WORKER_ARG)) {
+        run();
     }
+}
+
+/// Be an extraction worker: serve requests until the parent goes away, and
+/// exit. For a program that is nothing else; one that is something else as
+/// well calls [`run_if_worker`].
+pub fn run() -> ! {
     lower_priority();
     limit_memory();
     // Deeply nested documents recurse deeply; give the parsers room.
@@ -111,6 +126,24 @@ fn limit_memory() {
         unsafe {
             libc::setrlimit(libc::RLIMIT_AS, &limit);
         }
+    }
+    // A phone has less to give, and no swap to speak of. What is limited is
+    // the memory that can be written to: the allocator of Android sets
+    // aside far more addresses than it ever uses, and those would count
+    // against a limit like the one above.
+    #[cfg(target_os = "android")]
+    {
+        const LIMIT: libc::rlim_t = 1536 << 20;
+        let limit = libc::rlimit {
+            rlim_cur: LIMIT,
+            rlim_max: LIMIT,
+        };
+        // SAFETY: `limit` is a valid rlimit structure.
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_DATA, &limit);
+        }
+        // Should memory run out all the same, this goes before the app.
+        let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     }
 }
 
@@ -157,6 +190,8 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
             recognize_request(path, number as u32, extra).map(|page| encode_page(&page))
         } else if op == OP_VIEW {
             view_request(path, number as u32, extra).map(|view| view.encode())
+        } else if op == OP_PICTURE {
+            picture_guarded(path, number as u32).map(|loaded| encode_picture(&loaded))
         } else {
             // A document kept open for its pages is in the way now.
             picture::forget_pdf();
@@ -216,6 +251,20 @@ fn view_request(path: &Path, page: u32, extra: &[u8]) -> Result<PageView, Extrac
     pageview::draw_guarded(path, page, fit)
 }
 
+/// A page as the picture a recogniser is given, and the number of pages the
+/// file has. No picture: it is too small to hold text.
+type LoadedPicture = (u32, Option<Gray>);
+
+/// Make the picture of a page in this process; a panic in a decoder or the
+/// renderer becomes an error.
+fn picture_guarded(path: &Path, page: u32) -> Result<LoadedPicture, ExtractError> {
+    std::panic::catch_unwind(|| picture::load(path, page)).unwrap_or_else(|payload| {
+        // Whatever was open may be in no state to be used again.
+        picture::forget_pdf();
+        Err(ExtractError::Panic(panic_message(payload)))
+    })
+}
+
 /// Recognise a page in this process; a panic in a decoder or the renderer
 /// becomes an error.
 fn recognize_guarded(
@@ -232,6 +281,19 @@ fn recognize_guarded(
         picture::forget_pdf();
         Err(ExtractError::Panic(panic_message(payload)))
     })
+}
+
+/// Have a picture read that was made elsewhere; a panic in the recogniser
+/// becomes an error.
+fn recognize_picture_guarded(
+    recognizer: &Recognizer,
+    picture: &Gray,
+    languages: &[String],
+) -> Result<PageText, ExtractError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        recognizer.recognize(picture, languages)
+    }))
+    .unwrap_or_else(|payload| Err(ExtractError::Panic(panic_message(payload))))
 }
 
 fn encode_document(document: &Extracted) -> Vec<u8> {
@@ -273,6 +335,36 @@ fn decode_page(body: &[u8]) -> Option<RecognizedPage> {
         pages: u32::from_le_bytes(body.get(..4)?.try_into().ok()?),
         text: PageText::decode(std::str::from_utf8(&body[4..]).ok()?)?,
     })
+}
+
+fn encode_picture((pages, picture): &LoadedPicture) -> Vec<u8> {
+    let (width, height, pixels) = match picture {
+        Some(picture) => (picture.width, picture.height, picture.pixels.as_slice()),
+        None => (0, 0, [].as_slice()),
+    };
+    let mut out = Vec::with_capacity(12 + pixels.len());
+    for number in [*pages, width, height] {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    out.extend_from_slice(pixels);
+    out
+}
+
+fn decode_picture(body: &[u8]) -> Option<LoadedPicture> {
+    let number = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?))
+    };
+    let (pages, width, height) = (number(0)?, number(4)?, number(8)?);
+    let pixels = &body[12..];
+    if pixels.len() as u64 != width as u64 * height as u64 {
+        return None;
+    }
+    let picture = (!pixels.is_empty()).then(|| Gray {
+        width,
+        height,
+        pixels: pixels.to_vec(),
+    });
+    Some((pages, picture))
 }
 
 // ---------------------------------------------------------------------------
@@ -365,6 +457,30 @@ impl Running {
         let _ = self.child.wait();
     }
 
+    /// The worker has gone without an answer: was it killed from outside?
+    /// A system that is short of memory does that, or one that thinks a
+    /// program in the background has had its share, and it says nothing
+    /// about the document. (A parser that breaks ends another way.)
+    fn was_killed(mut self) -> bool {
+        // It has closed its end of the pipe, so it is as good as gone.
+        let gone_by = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < gone_by {
+            match self.child.try_wait() {
+                #[cfg(unix)]
+                Ok(Some(status)) => {
+                    use std::os::unix::process::ExitStatusExt;
+                    return status.signal() == Some(libc::SIGKILL);
+                }
+                #[cfg(not(unix))]
+                Ok(Some(_)) => return false,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+        self.kill();
+        false
+    }
+
     /// Let the worker finish by closing its input.
     fn retire(self) {
         let Running {
@@ -377,6 +493,19 @@ impl Running {
             .spawn(move || {
                 let _ = child.wait();
             });
+    }
+}
+
+/// Why a call has no answer.
+enum Failure {
+    /// The worker was killed, and not by this process.
+    Killed,
+    Because(ExtractError),
+}
+
+impl From<ExtractError> for Failure {
+    fn from(e: ExtractError) -> Failure {
+        Failure::Because(e)
     }
 }
 
@@ -446,9 +575,46 @@ impl WorkerClient {
         PageView::decode(&body).ok_or(ExtractError::Crashed)
     }
 
+    /// Page `page` of a PDF, or a picture, as a recogniser is given it.
+    pub(crate) fn picture(
+        &mut self,
+        path: &Path,
+        page: u32,
+        timeout: Duration,
+    ) -> Result<LoadedPicture, ExtractError> {
+        let request = encode_request(OP_PICTURE, page as u64, &[], path);
+        let body = self.call(&request, timeout)?;
+        decode_picture(&body).ok_or(ExtractError::Crashed)
+    }
+
+    /// Whether there is a worker to be had: the program can be started, and
+    /// answers. For a program that would rather read documents itself than
+    /// not at all where its worker does not run.
+    pub fn answers(&mut self) -> bool {
+        // Nothing is of this kind, and to be told so is an answer.
+        let request = encode_request(u8::MAX, 0, &[], Path::new(""));
+        matches!(
+            self.call(&request, Duration::from_secs(10)),
+            Err(ExtractError::Parse(_))
+        )
+    }
+
     /// Send a request and wait for the answer: its body, or the error it
-    /// reports.
+    /// reports. A worker that was killed while it was at it is no fault of
+    /// the document, which is given to another one, once.
     fn call(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, ExtractError> {
+        self.call_once(request, timeout)
+            .or_else(|failure| match failure {
+                Failure::Killed => self.call_once(request, timeout),
+                failure => Err(failure),
+            })
+            .map_err(|failure| match failure {
+                Failure::Killed => ExtractError::Crashed,
+                Failure::Because(e) => e,
+            })
+    }
+
+    fn call_once(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, Failure> {
         // A worker that died while idle is detected when writing: retry once
         // with a fresh process.
         let mut attempts = 0;
@@ -467,7 +633,7 @@ impl WorkerClient {
                 Err(_) if attempts < 2 => running.kill(),
                 Err(_) => {
                     running.kill();
-                    return Err(ExtractError::Crashed);
+                    return Err(ExtractError::Crashed.into());
                 }
             }
         };
@@ -482,16 +648,19 @@ impl WorkerClient {
                 if code == 0 {
                     Ok(body)
                 } else {
-                    Err(ExtractError::from_code(code, lossy_string(&body)))
+                    Err(ExtractError::from_code(code, lossy_string(&body)).into())
                 }
             }
             Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
-                running.kill();
-                Err(ExtractError::Crashed)
+                if running.was_killed() {
+                    Err(Failure::Killed)
+                } else {
+                    Err(ExtractError::Crashed.into())
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
                 running.kill();
-                Err(ExtractError::Timeout)
+                Err(ExtractError::Timeout.into())
             }
         }
     }
@@ -562,11 +731,18 @@ impl Extractor {
     ) -> Result<RecognizedPage, ExtractError> {
         match &mut self.worker {
             // A recogniser that the program brought along lives in this
-            // process, and reads here.
-            Some(worker) if !recognizer.is_hosted() => {
-                worker.recognize(path, page, recognizer, languages, PAGE_TIMEOUT)
+            // process, and reads here. The picture it is given is made
+            // where nothing that goes wrong with it does any harm.
+            Some(worker) if recognizer.is_hosted() => {
+                let (pages, picture) = worker.picture(path, page, PAGE_TIMEOUT)?;
+                let text = match picture {
+                    Some(picture) => recognize_picture_guarded(recognizer, &picture, languages)?,
+                    None => PageText::default(),
+                };
+                Ok(RecognizedPage { pages, text })
             }
-            _ => recognize_guarded(recognizer, path, page, languages),
+            Some(worker) => worker.recognize(path, page, recognizer, languages, PAGE_TIMEOUT),
+            None => recognize_guarded(recognizer, path, page, languages),
         }
     }
 }
@@ -676,6 +852,113 @@ mod tests {
         }
         assert!(read_response(&mut stream).is_err());
         picture::forget_pdf();
+    }
+
+    #[test]
+    fn a_page_is_made_into_a_picture_for_a_recogniser_elsewhere() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let scan = fixtures.join("ocr/scan.pdf");
+        let mut requests = encode_request(OP_PICTURE, 0, &[], &scan);
+        requests.extend(encode_request(OP_PICTURE, 99, &[], &scan));
+        requests.extend(encode_request(u8::MAX, 0, &[], Path::new("")));
+        let mut responses = Vec::new();
+        serve(&mut Cursor::new(requests), &mut responses).unwrap();
+        let mut stream = Cursor::new(responses);
+
+        let (code, body) = read_response(&mut stream).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            decode_picture(&body),
+            Some(picture::load(&scan, 0).unwrap()),
+            "the very picture that is read where there is no worker"
+        );
+        let mut cut = body.clone();
+        cut.pop();
+        assert_eq!(decode_picture(&cut), None);
+        assert_eq!(decode_picture(&[1, 0, 0]), None);
+        // A picture too small to be read is none, and no failure.
+        assert_eq!(decode_picture(&encode_picture(&(3, None))), Some((3, None)));
+
+        // No such page, and nothing that can be asked for.
+        for _ in 0..2 {
+            let (code, body) = read_response(&mut stream).unwrap();
+            assert!(matches!(
+                ExtractError::from_code(code, String::from_utf8(body).unwrap()),
+                ExtractError::Parse(_)
+            ));
+        }
+        picture::forget_pdf();
+    }
+
+    #[test]
+    fn a_recogniser_that_panics_fails_and_takes_nothing_with_it() {
+        struct Breaks;
+        impl crate::ocr::HostRecognizer for Breaks {
+            fn recognize(
+                &self,
+                _picture: crate::ocr::GrayPicture<'_>,
+                _languages: &[String],
+            ) -> Result<Vec<Vec<crate::ocr::FoundWord>>, String> {
+                panic!("out of ink");
+            }
+        }
+        let recognizer = Recognizer::hosted("Breaks", vec![], std::sync::Arc::new(Breaks));
+        let picture = Gray {
+            width: 100,
+            height: 100,
+            pixels: vec![255; 100 * 100],
+        };
+        let result = recognize_picture_guarded(&recognizer, &picture, &[]);
+        assert!(matches!(result, Err(ExtractError::Panic(m)) if m == "out of ink"));
+    }
+
+    /// A worker that is a shell script: `first` is what it does the first
+    /// time it is started, and from the second time on it answers every
+    /// request with the text "read".
+    #[cfg(unix)]
+    fn script(dir: &Path, first: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join("worker.sh");
+        let marker = dir.join("started");
+        // No scanned pages, and the text: 8 bytes.
+        let answer = r"\247ANY\0\010\0\0\0\0\0\0\0read";
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\nif [ ! -e '{0}' ]; then : > '{0}'; head -c 4 > /dev/null; {first}; fi\n\
+                 while [ \"$(head -c 4 | wc -c)\" -eq 4 ]; do printf '{answer}'; sleep 0.2; done\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        exe
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_document_is_given_to_another_worker_when_the_system_killed_the_first() {
+        let read = |first: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut client = WorkerClient::new(script(tmp.path(), first));
+            client.extract(
+                Path::new("x.pdf"),
+                ContentKind::Pdf,
+                &ExtractOptions::default(),
+                Duration::from_secs(20),
+            )
+        };
+        assert_eq!(read("kill -KILL $$").unwrap(), "read");
+        // One that broke over the document is not asked again.
+        assert!(matches!(read("kill -SEGV $$"), Err(ExtractError::Crashed)));
+        assert!(matches!(read("exit 1"), Err(ExtractError::Crashed)));
+    }
+
+    #[test]
+    fn a_program_that_is_no_worker_does_not_answer() {
+        assert!(!WorkerClient::new(PathBuf::from("/nonexistent/anything-worker")).answers());
+        #[cfg(unix)]
+        assert!(!WorkerClient::new(PathBuf::from("/bin/true")).answers());
     }
 
     #[test]

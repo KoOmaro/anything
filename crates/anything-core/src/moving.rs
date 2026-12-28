@@ -30,7 +30,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use anything_core::table::{join_path, split_path};
+use crate::table::{join_path, split_path};
 
 /// What a name in a folder belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,7 +236,7 @@ pub fn plan(paths: &[String], folder: &str) -> Result<Plan, String> {
         folder: folder.to_string(),
         ..Plan::default()
     };
-    for path in crate::platform::outermost(paths) {
+    for path in outermost(paths) {
         // A link is moved itself, and not what it points to; one that
         // points nowhere exists all the same.
         let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -267,6 +267,23 @@ pub fn plan(paths: &[String], folder: &str) -> Result<Plan, String> {
         });
     }
     Ok(plan)
+}
+
+/// These paths, each once, without the ones that lie inside another of
+/// them: a folder takes what is in it along, so that is not to be moved a
+/// second time. (By the folders above each path, and not each against
+/// each: there may be very many.)
+pub fn outermost(paths: &[String]) -> Vec<&String> {
+    let all: HashSet<&Path> = paths.iter().map(Path::new).collect();
+    let mut seen: HashSet<&Path> = HashSet::new();
+    let mut left = Vec::new();
+    for path in paths {
+        let place = Path::new(path);
+        if !place.ancestors().skip(1).any(|above| all.contains(above)) && seen.insert(place) {
+            left.push(path);
+        }
+    }
+    left
 }
 
 /// Are these two paths one folder? As they are written or, where a link
@@ -475,7 +492,7 @@ pub fn take_back(
 /// A name for `name` that nothing in `folder` has: with a number before
 /// the extension, the first that is free. `letter.txt` becomes
 /// `letter (2).txt`.
-fn free_name(folder: &str, name: &str, is_dir: bool) -> String {
+pub fn free_name(folder: &str, name: &str, is_dir: bool) -> String {
     let (stem, extension) = match name.rfind('.') {
         Some(dot) if dot > 0 && !is_dir => name.split_at(dot),
         _ => (name, ""),
@@ -718,6 +735,42 @@ mod tests {
 
     fn go(plan: &Plan, answer: Answer) -> Moved {
         carry_out(plan, answer, &Progress::default(), &nothing_to_put_away)
+    }
+
+    #[test]
+    fn what_lies_inside_a_folder_goes_with_the_folder() {
+        let paths: Vec<String> = [
+            "/home/me/docs/a.txt",
+            "/home/me/docs",
+            "/home/me/docs/deep/b.txt",
+            "/home/me/docs-old/c.txt",
+            "/home/me/notes.txt",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            outermost(&paths),
+            [
+                "/home/me/docs",
+                "/home/me/docs-old/c.txt",
+                "/home/me/notes.txt"
+            ]
+        );
+        // The same path twice is one thing to move, and no reason to drop
+        // it; however it is written.
+        let twice = ["/a/b", "/a/b", "/a/b/"].map(String::from);
+        assert_eq!(outermost(&twice), ["/a/b"]);
+        assert!(outermost(&[]).is_empty());
+        // Many at once, in no time: every file of a large folder, and the
+        // folder.
+        let mut many: Vec<String> = (0..200_000)
+            .map(|number| format!("/home/me/photos/{}/img-{number}.jpg", number % 500))
+            .collect();
+        many.push("/home/me/photos/7".to_string());
+        let started = std::time::Instant::now();
+        let left = outermost(&many);
+        assert_eq!(left.len(), 200_000 - 400 + 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[test]

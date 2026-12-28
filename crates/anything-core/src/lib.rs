@@ -16,6 +16,7 @@ pub mod fuzzy;
 pub mod indexdir;
 pub mod logging;
 pub mod matcher;
+pub mod moving;
 pub mod ntfs;
 pub mod ocr;
 pub mod pageview;

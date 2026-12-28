@@ -1,5 +1,26 @@
 # What changed
 
+## Unreleased
+
+- **A document whose worker process was killed by the system is read
+  after all.** Where memory is short, the system ends programs, and a
+  document that was just being read counted as unreadable until it
+  changed. Now another worker is given it once more. A document that
+  crashes the worker by itself is still tried only once.
+- **For programs that are built on `anything-core`** — nothing changes
+  for Anything itself:
+  - **A program that cannot start itself again can read documents in a
+    process of its own all the same**, as the app for Android does now: it
+    brings a small program along that calls `worker::run`, and
+    `WorkerClient::answers` says whether that runs where it is.
+  - With a recogniser that the program brought along, pages of scans are
+    drawn and pictures decoded in the worker as well; only the recogniser
+    itself runs in the program.
+  - Moving files and taking a move back (`moving`), where on a page the
+    matches of a preview are (`pageview::marks`), and the beginning of a
+    search inside a folder (`query::search_in`) have moved from the window
+    to the engine.
+
 ## 0.13.1
 
 - **What is cut can be pasted in the file manager**
