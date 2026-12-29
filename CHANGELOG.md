@@ -1,7 +1,12 @@
 # What changed
 
-## Unreleased
+## 0.13.2
 
+- **A right click in a field for text offers Paste**
+  ([#49](https://github.com/prash-p/anything/pull/49)). The search field,
+  the field for a new name, and the fields of the settings, the filters
+  and the welcome had no menu, so what was on the clipboard could only be
+  pasted with the keyboard.
 - **A document whose worker process was killed by the system is read
   after all.** Where memory is short, the system ends programs, and a
   document that was just being read counted as unreadable until it
