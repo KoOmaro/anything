@@ -354,6 +354,7 @@ fn main() -> ExitCode {
         live: true,
         check_now: false,
         recognition: Recognition::Detect,
+        transcription: anything_core::engine::Transcription::Detect,
         file_tables: FileTables::System {
             helper: std::env::current_exe().ok(),
         },

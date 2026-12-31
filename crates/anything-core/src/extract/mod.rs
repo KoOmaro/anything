@@ -245,6 +245,9 @@ fn extract_raw(path: &Path, kind: ContentKind, limit: usize) -> Result<Extracted
                 scanned_pages: vec![0],
             })
         }
+        // Nothing to read in a recording without listening to it, which
+        // is not done here (see `crate::speech`).
+        ContentKind::Audio => return Ok(Extracted::default()),
         ContentKind::Text => plain::extract_text_file(path, text_read_limit)?,
         ContentKind::Html => html(path)?,
         ContentKind::Rtf => extract_rtf(path, limit)?,

@@ -931,7 +931,9 @@ fn describe(row: &RowInfo) -> &'static str {
         Some(ContentKind::Rtf) => "Rich text document",
         Some(ContentKind::Html) => "Web page",
         // Pictures are named by their category, read or not.
-        Some(ContentKind::Text | ContentKind::Image) | None => row.info.category.label(),
+        Some(ContentKind::Text | ContentKind::Image | ContentKind::Audio) | None => {
+            row.info.category.label()
+        }
     }
 }
 

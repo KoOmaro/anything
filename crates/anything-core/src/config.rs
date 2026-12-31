@@ -66,6 +66,21 @@ pub struct Config {
     /// Number of documents recognised at the same time; 0 picks
     /// automatically.
     pub ocr_threads: usize,
+    /// Listen to recordings (voice memos, meetings, podcasts) and index what
+    /// is said in them (see [`crate::speech`]). Off unless asked for: it
+    /// is the slowest thing Anything does, and it needs a speech model.
+    pub speech: bool,
+    /// The speech model to listen with: a GGUF file. Empty: the one in the
+    /// `models` folder next to the index, if there is one.
+    pub speech_model: String,
+    /// The language that is spoken (`en`, `de`, …). Empty: the model finds
+    /// out by itself, where it can.
+    pub speech_language: String,
+    /// At most this many minutes of one recording are listened to; 0 is no
+    /// limit.
+    pub speech_max_minutes: u32,
+    /// Number of processor threads to listen with; 0 picks automatically.
+    pub speech_threads: usize,
     /// Windows: list the folders on NTFS drives from the file table of the
     /// drive, which takes seconds where going through the folders takes
     /// minutes. Reading it takes the rights of an administrator.
@@ -99,6 +114,11 @@ impl Default for Config {
             ocr_languages: Vec::new(),
             ocr_max_pages: 200,
             ocr_threads: 0,
+            speech: false,
+            speech_model: String::new(),
+            speech_language: String::new(),
+            speech_max_minutes: 240,
+            speech_threads: 0,
             ntfs_fast_scan: false,
             cloud_read: false,
             cloud_max_file_size_mb: 64,
@@ -296,6 +316,8 @@ impl Config {
         }
         self.ocr_languages.retain(|l| !l.is_empty());
         self.ocr_languages.dedup();
+        self.speech_model = self.speech_model.trim().to_string();
+        self.speech_language = self.speech_language.trim().to_ascii_lowercase();
     }
 
     /// Why `folder` (normalised) cannot be left out, if it cannot: an
@@ -404,6 +426,21 @@ impl Config {
     /// Are pictures given to text recognition?
     pub fn reads_pictures(&self) -> bool {
         self.index_contents && self.ocr && self.ocr_images
+    }
+
+    /// Are recordings listened to?
+    pub fn hears_recordings(&self) -> bool {
+        self.index_contents && self.speech
+    }
+
+    /// Number of processor threads to listen with. One recording is
+    /// listened to at a time, so this is all the lane ever takes.
+    pub fn effective_speech_threads(&self) -> usize {
+        if self.speech_threads > 0 {
+            return self.speech_threads.min(16);
+        }
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        (cores / 4).clamp(1, 4)
     }
 
     /// Are files that are kept online fetched to be read?
@@ -526,6 +563,17 @@ impl DataPaths {
     /// Where recognised pages are remembered (see `ocr::cache`).
     pub fn reading_cache_dir(&self) -> PathBuf {
         self.data_dir.join("ocr")
+    }
+
+    /// Where what was heard in recordings is remembered (see
+    /// `speech::cache`).
+    pub fn speech_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("speech")
+    }
+
+    /// Where speech models are looked for.
+    pub fn models_dir(&self) -> PathBuf {
+        self.data_dir.join("models")
     }
 
     pub fn content_dir(&self) -> PathBuf {

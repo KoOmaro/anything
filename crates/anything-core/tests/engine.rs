@@ -76,6 +76,7 @@ fn options(env: &Env, live: bool) -> EngineOptions {
         check_now: false,
         // Reading scans has its own tests (tests/reading.rs).
         recognition: Recognition::Off,
+        transcription: anything_core::engine::Transcription::Off,
         file_tables: FileTables::Off,
         online_files: anything_core::engine::OnlineFiles::System,
     }

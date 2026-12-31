@@ -79,6 +79,8 @@ use crate::query::Now;
 use crate::search::{
     self, Preview, SearchError, SearchRequest, SearchResults, SortKey, Suggestion,
 };
+use crate::speech::cache::{Cache as SpeechCache, Key as SpeechKey};
+use crate::speech::Transcriber;
 use crate::table::{split_path, ContentState, EntryInfo, FileTable, Meta};
 use crate::textmatch::Snippet;
 use crate::usage::Usage;
@@ -112,6 +114,17 @@ const READING_COMMIT_INTERVAL: Duration = Duration::from_secs(20);
 const RECOGNIZER_CHECK_INTERVAL: Duration = Duration::from_secs(120);
 /// What has been recognised is kept up to this size on disk.
 const READING_CACHE_BYTES: u64 = 2 << 30;
+/// Jobs prepared per refill of the line of recordings.
+const HEAR_BATCH: usize = 64;
+/// What has been heard is kept up to this size on disk. It is text, and
+/// not much of it: an hour of talking is some sixty kilobytes.
+const SPEECH_CACHE_BYTES: u64 = 256 << 20;
+/// A recording of which this many pieces in a row cannot be listened to
+/// is given up.
+const PIECES_GIVEN_UP_AFTER: u32 = 3;
+/// When this many recordings in a row were given up and none was heard,
+/// it is the transcriber that does not work.
+const RECORDINGS_GIVEN_UP_AFTER: u32 = 3;
 /// Files prepared per refill of the line of files that are kept online.
 const FETCH_BATCH: usize = 256;
 /// This much room is left on a disk, whatever is fetched.
@@ -178,6 +191,8 @@ pub struct EngineOptions {
     pub check_now: bool,
     /// What reads scans and pictures.
     pub recognition: Recognition,
+    /// What listens to recordings.
+    pub transcription: Transcription,
     /// Where the file tables of volumes come from, for the folders that
     /// the configuration wants listed from them.
     pub file_tables: FileTables,
@@ -247,6 +262,19 @@ pub enum Recognition {
     With(Recognizer),
 }
 
+/// Where what is said in recordings comes from.
+#[derive(Clone, Debug, Default)]
+pub enum Transcription {
+    /// The speech engine of the program, with the model the configuration
+    /// names (see [`Transcriber::find`]).
+    #[default]
+    Detect,
+    /// Nothing: recordings stay unheard.
+    Off,
+    /// This transcriber.
+    With(Transcriber),
+}
+
 impl EngineOptions {
     /// Options for an interactive application using the default locations
     /// and its own executable as extraction worker.
@@ -258,6 +286,7 @@ impl EngineOptions {
             live: true,
             check_now: false,
             recognition: Recognition::Detect,
+            transcription: Transcription::Detect,
             file_tables: FileTables::System {
                 helper: std::env::current_exe().ok(),
             },
@@ -323,6 +352,8 @@ pub struct Status {
     pub index_error: Option<String>,
     /// Text recognition.
     pub ocr: OcrStatus,
+    /// Listening to recordings.
+    pub speech: SpeechStatus,
     /// Whether the most recent scan of a folder could take its list from
     /// the file table of the drive, when that is wanted.
     pub file_table: FileTableUse,
@@ -377,6 +408,32 @@ pub struct OcrStatus {
     /// Pages recognised since this engine was opened (remembered ones not
     /// counted).
     pub pages_read: u64,
+}
+
+/// What is being done about recordings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpeechStatus {
+    /// The configuration asks for them to be listened to.
+    pub enabled: bool,
+    /// Who listens, for people: "whisper-base-Q8_0 (German)". `None`:
+    /// nothing does.
+    pub listener: Option<String>,
+    /// Why nothing listens although the configuration asks for it.
+    pub problem: Option<String>,
+    /// Recordings that have yet to be listened to.
+    pub waiting: usize,
+    /// Listening is going on right now.
+    pub listening: bool,
+    /// The recording being listened to: its name, the piece, and how many
+    /// pieces of it there are (both 0 while it is gone through for where
+    /// somebody speaks).
+    pub current: Option<(String, u32, u32)>,
+    /// Seconds of speech listened to since this engine was opened
+    /// (remembered ones not counted).
+    pub seconds_heard: u64,
+    /// Recordings whose contents are kept online: they are not fetched to
+    /// be listened to.
+    pub online: usize,
 }
 
 enum Command {
@@ -1119,10 +1176,11 @@ fn publish_counts(shared: &Shared) {
             table.content_counts(),
         )
     };
-    let (reads_online, automatically, last_checked) = {
+    let (reads_online, hears, automatically, last_checked) = {
         let config = shared.config.read();
         (
             config.reads_online_files(),
+            config.hears_recordings(),
             config.rescan_automatically,
             // Without having looked which folders are there: all count.
             shared
@@ -1138,6 +1196,9 @@ fn publish_counts(shared: &Shared) {
     status.content_indexed = counts.indexed;
     status.content_failed = counts.failed;
     status.ocr.waiting = counts.unread;
+    status.speech.enabled = hears;
+    status.speech.waiting = counts.unheard;
+    status.speech.online = counts.online_recordings;
     status.online.enabled = reads_online;
     status.rescans_automatically = automatically;
     status.last_checked = last_checked;
@@ -1224,6 +1285,10 @@ enum Outcome {
     NoReader(String),
     /// From the third lane: a file that is kept online, fetched and read.
     Fetched(Result<FetchedText, FetchError>),
+    /// From the fourth lane: what is said in a recording.
+    Heard(Result<Reading, ExtractError>),
+    /// The transcriber itself does not work. The job remains to be done.
+    NoListener(String),
 }
 
 /// What the third lane made of a file.
@@ -1247,6 +1312,7 @@ enum Lane {
     Text,
     Read,
     Fetch,
+    Hear,
 }
 
 struct Reading {
@@ -1291,6 +1357,62 @@ struct ReaderPool {
     results: Receiver<JobResult>,
     threads: usize,
     reader: Arc<Reader>,
+}
+
+/// Who listens, and how: what the thread of a [`ListenerPool`] works with.
+struct Listener {
+    transcriber: Transcriber,
+    /// The language the settings name, or empty.
+    language: String,
+    /// Names the transcriber and the language (see [`Transcriber::id`]).
+    id: String,
+    threads: usize,
+    /// At most this much of a recording is listened to; 0 is no limit.
+    limit_ms: u64,
+    cache: SpeechCache,
+    /// Set when the pool is stopped: stop at the next piece.
+    called_off: AtomicBool,
+    /// Everything else comes first: while this is set, no piece is begun.
+    hold: AtomicBool,
+    /// Recordings given up one after the other, with none heard between.
+    given_up: AtomicU64,
+    progress: Arc<HearProgress>,
+}
+
+impl Listener {
+    /// Wait until nothing else wants the processor. `false`: listening
+    /// was called off.
+    fn wait_for_turn(&self) -> bool {
+        while self.hold.load(Ordering::Relaxed) && !self.called_off.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        !self.called_off.load(Ordering::Relaxed)
+    }
+}
+
+/// How listening is getting on; outlives the pools.
+#[derive(Default)]
+struct HearProgress {
+    /// The recording being listened to: name, piece, pieces.
+    current: Mutex<Option<(String, u32, u32)>>,
+    /// Milliseconds of speech listened to.
+    heard_ms: AtomicU64,
+    /// Counts the changes of `current`.
+    steps: AtomicU64,
+}
+
+impl HearProgress {
+    fn step(&self, current: Option<(String, u32, u32)>) {
+        *self.current.lock() = current;
+        self.steps.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The thread of the fourth lane.
+struct ListenerPool {
+    jobs: Sender<Job>,
+    results: Receiver<JobResult>,
+    listener: Arc<Listener>,
 }
 
 /// A file to fetch, and who reads its scanned pages, if anybody does.
@@ -1434,6 +1556,30 @@ struct Coordinator {
     fetch_progress_seen: u64,
     /// How many of `marks` are from the third lane.
     fetch_marks: usize,
+
+    /// The fourth lane: recordings.
+    transcription: Transcription,
+    transcriber: Option<Transcriber>,
+    transcriber_checked: Instant,
+    /// Why nothing listens, for people.
+    transcriber_problem: Option<String>,
+    /// The transcriber that stopped working under our hands (its id): it
+    /// is not started again as it is.
+    transcriber_broken: Option<String>,
+    listeners: Option<ListenerPool>,
+    hearing_queue: VecDeque<Job>,
+    being_heard: HashSet<u64>,
+    /// Something may have joined the recordings to listen to.
+    need_hearing_refill: bool,
+    /// The last refill left recordings for the next.
+    hearing_backlog: bool,
+    hearing_refill_at: Option<Instant>,
+    hear_progress: Arc<HearProgress>,
+    hear_progress_seen: u64,
+    /// Who listens, for people.
+    listener_name: Option<String>,
+    /// How many of `marks` are from the fourth lane.
+    heard_marks: usize,
 
     marks: Vec<Mark>,
     /// Ids in `marks`: extracted, waiting for the next commit. Their table
@@ -1841,6 +1987,168 @@ fn fetch_document(
     Ok(read)
 }
 
+fn spawn_listener(
+    worker_exe: Option<PathBuf>,
+    listener: Arc<Listener>,
+    cloud: Arc<dyn CloudFiles>,
+) -> ListenerPool {
+    // One recording at a time, and nothing waiting that a newer one could
+    // no longer overtake.
+    let (job_tx, job_rx) = bounded::<Job>(1);
+    let (result_tx, result_rx) = bounded::<JobResult>(2);
+    let on_thread = listener.clone();
+    let spawned = std::thread::Builder::new()
+        .name("listen".into())
+        .spawn(move || {
+            let listener = on_thread;
+            let mut extractor = Extractor::new(worker_exe);
+            for job in job_rx {
+                let outcome = if listener.called_off.load(Ordering::Relaxed) {
+                    Outcome::CalledOff
+                } else if let Some(online) = not_here(cloud.as_ref(), &job) {
+                    Outcome::Heard(Err(online))
+                } else {
+                    hear_recording(&listener, &mut extractor, &job)
+                };
+                listener.progress.step(None);
+                if result_tx.send(JobResult { job, outcome }).is_err() {
+                    break;
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        log::error!("cannot start the thread that listens to recordings: {e}");
+    }
+    ListenerPool {
+        jobs: job_tx,
+        results: result_rx,
+        listener,
+    }
+}
+
+/// Listen to a recording: find where somebody speaks, and have what is
+/// said there written down, piece by piece. What is remembered of it is
+/// not listened to again. Before every piece the lane waits for its turn,
+/// so that it is never more than one piece in anybody's way.
+fn hear_recording(listener: &Listener, extractor: &mut Extractor, job: &Job) -> Outcome {
+    let key = match SpeechKey::for_file(&job.path, &listener.id) {
+        Ok(key) => key,
+        Err(e) => return Outcome::Heard(Err(e.into())),
+    };
+    let known = listener.cache.load(&key);
+    listener.progress.step(Some((job.name.clone(), 0, 0)));
+    let plan = match known.plan_for(listener.limit_ms) {
+        Some(plan) => plan.clone(),
+        None => {
+            if !listener.wait_for_turn() {
+                return Outcome::CalledOff;
+            }
+            let detector = listener.transcriber.detector();
+            match extractor.survey(&job.path, job.size, &detector, listener.limit_ms) {
+                Ok(plan) => {
+                    if let Err(e) = listener.cache.set_plan(&key, listener.limit_ms, &plan) {
+                        log::debug!("cannot remember where somebody speaks: {e}");
+                    }
+                    plan
+                }
+                Err(ExtractError::Unavailable(message)) => return Outcome::NoListener(message),
+                Err(e) => return Outcome::Heard(Err(e)),
+            }
+        }
+    };
+    let count = plan.pieces.len() as u32;
+    // After the last piece that has to be asked for, the recording need
+    // not be kept open.
+    let last_asked = plan
+        .pieces
+        .iter()
+        .rposition(|piece| known.text_of(*piece).is_none());
+    let mut text = String::new();
+    let mut problem = None;
+    let (mut heard, mut failed, mut failed_in_a_row) = (0u32, 0u32, 0u32);
+    for (i, piece) in plan.pieces.iter().enumerate() {
+        if listener.called_off.load(Ordering::Relaxed) {
+            return Outcome::CalledOff;
+        }
+        listener
+            .progress
+            .step(Some((job.name.clone(), i as u32 + 1, count)));
+        let words = match known.text_of(*piece) {
+            Some(words) => Some(words.to_string()),
+            None => {
+                if !listener.wait_for_turn() {
+                    return Outcome::CalledOff;
+                }
+                let last = Some(i) == last_asked;
+                match extractor.hear(
+                    &job.path,
+                    *piece,
+                    last,
+                    &listener.transcriber,
+                    &listener.language,
+                    listener.threads,
+                ) {
+                    Ok(words) => {
+                        if let Err(e) = listener.cache.add_piece(&key, *piece, &words) {
+                            log::debug!("cannot remember what was heard: {e}");
+                        }
+                        listener
+                            .progress
+                            .heard_ms
+                            .fetch_add((piece.end_ms - piece.start_ms) as u64, Ordering::Relaxed);
+                        listener.given_up.store(0, Ordering::Relaxed);
+                        failed_in_a_row = 0;
+                        Some(words)
+                    }
+                    Err(ExtractError::Unavailable(message)) => return Outcome::NoListener(message),
+                    // The file is gone, or cannot be opened.
+                    Err(ExtractError::Io(e)) => return Outcome::Heard(Err(ExtractError::Io(e))),
+                    Err(e) => {
+                        failed += 1;
+                        failed_in_a_row += 1;
+                        problem = Some(format!(
+                            "at {}: {e}",
+                            crate::speech::clock(piece.start_ms as u64)
+                        ));
+                        if failed_in_a_row >= PIECES_GIVEN_UP_AFTER {
+                            break;
+                        }
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(words) = words {
+            heard += 1;
+            if !words.is_empty() {
+                text.push_str(&words);
+                text.push('\n');
+            }
+        }
+    }
+    if failed_in_a_row >= PIECES_GIVEN_UP_AFTER || (heard == 0 && failed > 0) {
+        let message = problem.unwrap_or_default();
+        // One recording that cannot be listened to is a broken recording.
+        // One after the other, with nothing heard in between, is a
+        // transcriber that does not work: the recordings are not at fault.
+        let given_up = listener.given_up.fetch_add(1, Ordering::Relaxed) + 1;
+        if given_up >= RECORDINGS_GIVEN_UP_AFTER as u64 {
+            return Outcome::NoListener(format!("it fails on every recording ({message})"));
+        }
+        if heard == 0 {
+            return Outcome::Heard(Err(ExtractError::Parse(message)));
+        }
+        problem = Some(format!("given up {message}"));
+    }
+    if problem.is_none() && plan.cut_short {
+        problem = Some(format!(
+            "only the first {} minutes were listened to (the limit is in the settings)",
+            listener.limit_ms / 60_000
+        ));
+    }
+    Outcome::Heard(Ok(Reading { text, problem }))
+}
+
 /// The state in which an entry of this kind waits for text recognition.
 fn awaiting_state(kind: ContentKind) -> ContentState {
     if kind == ContentKind::Image {
@@ -1940,6 +2248,21 @@ impl Coordinator {
             fetch_progress: Arc::new(FetchProgress::default()),
             fetch_progress_seen: 0,
             fetch_marks: 0,
+            transcription: options.transcription.clone(),
+            transcriber: None,
+            transcriber_checked: now,
+            transcriber_problem: None,
+            transcriber_broken: None,
+            listeners: None,
+            hearing_queue: VecDeque::new(),
+            being_heard: HashSet::new(),
+            need_hearing_refill: true,
+            hearing_backlog: false,
+            hearing_refill_at: None,
+            hear_progress: Arc::new(HearProgress::default()),
+            hear_progress_seen: 0,
+            listener_name: None,
+            heard_marks: 0,
             marks: Vec::new(),
             awaiting_commit: HashSet::new(),
             files_read: 0,
@@ -1979,9 +2302,11 @@ impl Coordinator {
             let readings = self.readers.as_ref().map(|p| p.results.clone());
             let never_fetched = never();
             let fetched = self.fetchers.as_ref().map(|p| p.results.clone());
+            let never_heard = never();
+            let heard = self.listeners.as_ref().map(|p| p.results.clone());
             let wait = if self.is_indexing() {
                 Duration::from_millis(50)
-            } else if self.is_reading() || self.is_fetching() {
+            } else if self.is_reading() || self.is_fetching() || self.is_hearing() {
                 // Results wake the loop by themselves.
                 Duration::from_millis(250)
             } else {
@@ -2017,6 +2342,12 @@ impl Coordinator {
                         self.status_dirty = true;
                     }
                 },
+                recv(heard.as_ref().unwrap_or(&never_heard)) -> result => {
+                    if let Ok(result) = result {
+                        self.handle_result(result);
+                        self.status_dirty = true;
+                    }
+                },
                 default(wait) => {}
             }
             self.housekeeping();
@@ -2033,8 +2364,23 @@ impl Coordinator {
             || !self.queue.is_empty()
             || !self.in_flight.is_empty()
             || (self.need_refill && !self.content_broken && self.config.index_contents)
-            || self.marks.len() > self.read_marks + self.fetch_marks
+            || self.marks.len() > self.read_marks + self.fetch_marks + self.heard_marks
             || self.deletes_pending
+    }
+
+    /// Recordings being listened to.
+    fn is_hearing(&self) -> bool {
+        self.hearing_ahead() || self.heard_marks > 0
+    }
+
+    /// There are, or may be, recordings left to listen to.
+    fn hearing_ahead(&self) -> bool {
+        self.listeners.is_some()
+            && !self.content_broken
+            && (self.need_hearing_refill
+                || self.hearing_backlog
+                || !self.hearing_queue.is_empty()
+                || !self.being_heard.is_empty())
     }
 
     /// Files that are kept online being fetched and read.
@@ -2080,6 +2426,7 @@ impl Coordinator {
         // What was read long ago of files that no longer exist is thrown
         // out once the cache has grown large.
         let cache = Cache::new(self.shared.paths.reading_cache_dir());
+        let heard = SpeechCache::new(self.shared.paths.speech_cache_dir());
         let cloud = self.cloud.clone();
         let fetch_dir = self.shared.paths.fetch_dir();
         let tidy = std::thread::Builder::new()
@@ -2092,6 +2439,10 @@ impl Coordinator {
                 let removed = cache.prune(READING_CACHE_BYTES);
                 if removed > 0 {
                     log::info!("text recognition cache: {removed} old entries removed");
+                }
+                let removed = heard.prune(SPEECH_CACHE_BYTES);
+                if removed > 0 {
+                    log::info!("what was heard in recordings: {removed} old entries removed");
                 }
             });
         if let Err(e) = tidy {
@@ -2150,6 +2501,7 @@ impl Coordinator {
         self.need_refill = true;
         self.need_reading_refill = true;
         self.need_fetch_refill = true;
+        self.need_hearing_refill = true;
     }
 
     // -- configuration --------------------------------------------------------
@@ -2172,6 +2524,7 @@ impl Coordinator {
             || old.index_contents != new.index_contents
             || old.index_unknown_as_text != new.index_unknown_as_text
             || old.reads_pictures() != new.reads_pictures()
+            || old.hears_recordings() != new.hears_recordings()
             || old.max_file_size_mb != new.max_file_size_mb;
         let roots_removed = old.roots.iter().any(|r| !new.roots.contains(r));
         // Folders whose files are read now and were found by name only, or
@@ -2313,6 +2666,11 @@ impl Coordinator {
         }
         self.setup_recognition();
         self.setup_fetching(asked);
+        if asked {
+            // Whatever did not work may have been put right.
+            self.transcriber_broken = None;
+        }
+        self.setup_transcription();
         self.shared.changed();
         self.status_dirty = true;
     }
@@ -2580,6 +2938,131 @@ impl Coordinator {
             return;
         }
         self.setup_recognition();
+        self.status_dirty = true;
+    }
+
+    /// Start, stop or replace the thread that listens to recordings, as
+    /// the configuration and what there is to listen with say.
+    fn setup_transcription(&mut self) {
+        self.transcriber_checked = Instant::now();
+        if !self.config.hears_recordings() {
+            self.transcriber = None;
+            self.listener_name = None;
+            self.transcriber_problem = None;
+            self.stop_listeners();
+            return;
+        }
+        // Looked for anew each time: a model may have been put there, or
+        // another one named, since.
+        let found = match &self.transcription {
+            Transcription::Detect => {
+                Transcriber::find(&self.config, &self.shared.paths).map_err(|missing| missing.0)
+            }
+            Transcription::Off => Err(String::new()),
+            Transcription::With(transcriber) => Ok(transcriber.clone()),
+        };
+        let language = self.config.speech_language.clone();
+        let found = found.and_then(|transcriber| {
+            // What failed is not tried again as it is.
+            if self.transcriber_broken.as_deref() == Some(&transcriber.id(&language)) {
+                Err(self.transcriber_problem.clone().unwrap_or_default())
+            } else {
+                Ok(transcriber)
+            }
+        });
+        let transcriber = match found {
+            Ok(transcriber) => transcriber,
+            Err(why) => {
+                if self.transcriber.is_some() || self.transcriber_problem.as_deref() != Some(&why) {
+                    log::info!("recordings are not listened to: {why}");
+                }
+                self.transcriber = None;
+                self.listener_name = None;
+                self.transcriber_problem = (!why.is_empty()).then_some(why);
+                self.stop_listeners();
+                return;
+            }
+        };
+        if self.transcriber.as_ref() != Some(&transcriber) {
+            log::info!("recordings are listened to with {}", transcriber.name);
+            self.transcriber = Some(transcriber.clone());
+        }
+        self.transcriber_problem = None;
+        self.listener_name = Some(transcriber.describe(&language));
+        let id = transcriber.id(&language);
+        let threads = self.config.effective_speech_threads();
+        let limit_ms = self.config.speech_max_minutes as u64 * 60_000;
+        let unchanged = self.listeners.as_ref().is_some_and(|pool| {
+            pool.listener.transcriber == transcriber
+                && pool.listener.id == id
+                && pool.listener.threads == threads
+                && pool.listener.limit_ms == limit_ms
+        });
+        if unchanged {
+            return;
+        }
+        self.stop_listeners();
+        let listener = Arc::new(Listener {
+            transcriber,
+            language,
+            id,
+            threads,
+            limit_ms,
+            cache: SpeechCache::new(self.shared.paths.speech_cache_dir()),
+            called_off: AtomicBool::new(false),
+            // Until it is known that nothing else is going on.
+            hold: AtomicBool::new(true),
+            given_up: AtomicU64::new(0),
+            progress: self.hear_progress.clone(),
+        });
+        self.listeners = Some(spawn_listener(
+            self.worker_exe.clone(),
+            listener,
+            self.cloud.clone(),
+        ));
+        self.need_hearing_refill = true;
+    }
+
+    fn stop_listeners(&mut self) {
+        if let Some(pool) = self.listeners.take() {
+            // A long recording is given up at its next piece; what was
+            // heard of it is remembered.
+            pool.listener.called_off.store(true, Ordering::Relaxed);
+        }
+        self.hearing_queue.clear();
+        self.being_heard.clear();
+        *self.hear_progress.current.lock() = None;
+    }
+
+    /// The transcriber stopped working under our hands.
+    fn transcriber_lost(&mut self, message: &str) {
+        if let Some(pool) = &self.listeners {
+            log::warn!("listening to recordings stopped working: {message}");
+            self.transcriber_broken = Some(pool.listener.id.clone());
+        }
+        self.transcriber = None;
+        self.listener_name = None;
+        self.transcriber_problem = Some(message.to_string());
+        self.stop_listeners();
+        self.transcriber_checked = Instant::now();
+        self.status_dirty = true;
+    }
+
+    /// Without a transcriber, look for one now and then: a model may have
+    /// been put where it is looked for in the meantime.
+    fn look_for_transcriber(&mut self) {
+        if self.transcriber.is_some()
+            || !self.config.hears_recordings()
+            || matches!(self.transcription, Transcription::Off)
+            || self.transcriber_checked.elapsed() < RECOGNIZER_CHECK_INTERVAL
+        {
+            return;
+        }
+        if self.shared.status.lock().speech.waiting == 0 {
+            self.transcriber_checked = Instant::now();
+            return;
+        }
+        self.setup_transcription();
         self.status_dirty = true;
     }
 
@@ -3298,6 +3781,75 @@ impl Coordinator {
         }
     }
 
+    /// Line up the recordings to listen to, newest first.
+    fn refill_hearing(&mut self) {
+        if self.listeners.is_none() || self.content_broken {
+            return;
+        }
+        // New arrivals go to the front, so the line is drawn up anew when
+        // there may be some, and otherwise when it has been worked off.
+        let wanted =
+            self.need_hearing_refill || (self.hearing_backlog && self.hearing_queue.is_empty());
+        if !wanted || self.hearing_refill_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.need_hearing_refill = false;
+        self.hearing_backlog = false;
+        // Going through the table is not free.
+        self.hearing_refill_at = Some(Instant::now() + Duration::from_millis(500));
+        self.hearing_queue.clear();
+        let now_ns = system_time_ns(SystemTime::now());
+        let table = self.shared.table.read();
+        let mut candidates: Vec<(i64, u32)> = Vec::new();
+        for idx in table.awaiting_hearing() {
+            let id = table.id(idx);
+            if self.being_heard.contains(&id) || self.awaiting_commit.contains(&id) {
+                continue;
+            }
+            let mtime = table.mtime(idx);
+            if (0..SETTLE_NS).contains(&(now_ns - mtime)) {
+                // Probably still being recorded.
+                self.need_hearing_refill = true;
+                continue;
+            }
+            candidates.push((mtime, idx));
+        }
+        let newest_first = |c: &(i64, u32)| (std::cmp::Reverse(c.0), c.1);
+        if candidates.len() > HEAR_BATCH {
+            candidates.select_nth_unstable_by_key(HEAR_BATCH, newest_first);
+            candidates.truncate(HEAR_BATCH);
+            self.hearing_backlog = true;
+        }
+        candidates.sort_unstable_by_key(newest_first);
+        for (_, idx) in candidates {
+            let Some(kind) = table.kind(idx) else {
+                continue;
+            };
+            self.hearing_queue.push_back(Job::of(&table, idx, kind));
+        }
+    }
+
+    fn feed_listeners(&mut self) {
+        let Some(pool) = &self.listeners else {
+            return;
+        };
+        // One at a time: what waits in the line can still be overtaken by
+        // a newer recording, what was handed over cannot.
+        if !self.being_heard.is_empty() {
+            return;
+        }
+        if let Some(job) = self.hearing_queue.pop_front() {
+            let id = job.id;
+            match pool.jobs.try_send(job) {
+                Ok(()) => {
+                    self.being_heard.insert(id);
+                }
+                Err(TrySendError::Full(job)) => self.hearing_queue.push_front(job),
+                Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
     fn handle_results(&mut self, first: JobResult) {
         let mut next = Some(first);
         let mut handled = 0;
@@ -3319,6 +3871,9 @@ impl Coordinator {
                 if self.being_read.remove(&job.id) {
                     self.need_reading_refill = true;
                 }
+                if self.being_heard.remove(&job.id) {
+                    self.need_hearing_refill = true;
+                }
             }
             Outcome::NoReader(message) => {
                 // Results of a pool that was stopped are of no interest.
@@ -3328,6 +3883,14 @@ impl Coordinator {
                 }
             }
             Outcome::Fetched(result) => self.fetched_result(job, result),
+            Outcome::Heard(result) => self.heard_result(job, result),
+            Outcome::NoListener(message) => {
+                // Results of a pool that was stopped are of no interest.
+                if self.being_heard.contains(&job.id) {
+                    self.note_problem(&job, &message);
+                    self.transcriber_lost(&message);
+                }
+            }
         }
     }
 
@@ -3563,11 +4126,13 @@ impl Coordinator {
         self.awaiting_commit.clear();
         self.read_marks = 0;
         self.fetch_marks = 0;
+        self.heard_marks = 0;
         self.uncommitted_bytes = 0;
         self.deletes_pending = false;
         self.queue.clear();
         self.reading_queue.clear();
         self.fetch_queue.clear();
+        self.hearing_queue.clear();
         self.status_dirty = true;
         self.publish_now = true;
     }
@@ -3597,6 +4162,7 @@ impl Coordinator {
         self.awaiting_commit.insert(job.id);
         self.read_marks += usize::from(lane == Lane::Read);
         self.fetch_marks += usize::from(lane == Lane::Fetch);
+        self.heard_marks += usize::from(lane == Lane::Hear);
         self.marks.push(Mark {
             id: job.id,
             size: job.size,
@@ -3710,6 +4276,48 @@ impl Coordinator {
         self.mark(&job, from, state, Lane::Read);
     }
 
+    /// The fourth lane listened to a recording.
+    fn heard_result(&mut self, job: Job, result: Result<Reading, ExtractError>) {
+        if !self.being_heard.remove(&job.id) {
+            // Belongs to a pool that was stopped.
+            return;
+        }
+        if self.content_broken {
+            return;
+        }
+        if !self.is_current(&job, ContentState::Pending) {
+            // Changed or gone in the meantime: it comes here again.
+            self.need_hearing_refill = true;
+            return;
+        }
+        let state = match result {
+            Ok(hearing) => {
+                if let Some(problem) = &hearing.problem {
+                    self.note_problem(&job, problem);
+                }
+                if hearing.text.trim().is_empty() {
+                    // Nobody says anything in it: music, a noise.
+                    let _ = self.shared.content.delete(job.id);
+                    ContentState::Failed
+                } else if self.add_document(&job, &hearing.text) {
+                    ContentState::Indexed
+                } else {
+                    return;
+                }
+            }
+            Err(e) => {
+                if matches!(e, ExtractError::Io(_)) && self.went_online(&job) {
+                    // Not listened to, and not fetched for it.
+                    return;
+                }
+                self.note_problem(&job, &e.to_string());
+                let _ = self.shared.content.delete(job.id);
+                ContentState::Failed
+            }
+        };
+        self.mark(&job, ContentState::Pending, state, Lane::Hear);
+    }
+
     fn maybe_commit(&mut self) {
         if self.content_broken || (self.marks.is_empty() && !self.deletes_pending) {
             return;
@@ -3720,8 +4328,8 @@ impl Coordinator {
             && self.scan.is_none()
             && self.scan_queue.is_empty();
         // Only the slow lanes have delivered.
-        let only_read =
-            !self.deletes_pending && self.marks.len() == self.read_marks + self.fetch_marks;
+        let only_read = !self.deletes_pending
+            && self.marks.len() == self.read_marks + self.fetch_marks + self.heard_marks;
         let since = self.last_commit.elapsed();
         let due = self.marks.len() >= MAX_UNCOMMITTED_DOCS
             || self.uncommitted_bytes >= MAX_UNCOMMITTED_BYTES
@@ -3729,7 +4337,10 @@ impl Coordinator {
                 // Text recognition delivers a document every few seconds:
                 // no reason to commit as often.
                 since >= READING_COMMIT_INTERVAL.max(self.commit_interval)
-                    || (drained && !self.reading_ahead() && !self.fetching_ahead())
+                    || (drained
+                        && !self.reading_ahead()
+                        && !self.fetching_ahead()
+                        && !self.hearing_ahead())
             } else {
                 since >= self.commit_interval || drained
             };
@@ -3761,6 +4372,7 @@ impl Coordinator {
         self.awaiting_commit.clear();
         self.read_marks = 0;
         self.fetch_marks = 0;
+        self.heard_marks = 0;
         // Documents that were written for entries which are no longer read
         // (the rules changed while the file was being read).
         let mut stale = Vec::new();
@@ -3786,6 +4398,7 @@ impl Coordinator {
                         self.need_refill = true;
                         self.need_reading_refill = true;
                         self.need_fetch_refill = true;
+                        self.need_hearing_refill = true;
                     }
                 }
             }
@@ -3866,10 +4479,23 @@ impl Coordinator {
         self.feed_readers();
         self.refill_fetch();
         self.feed_fetchers();
+        self.look_for_transcriber();
+        self.refill_hearing();
+        self.feed_listeners();
         self.maybe_commit();
 
         let indexing = self.is_indexing();
-        let busy = indexing || self.is_reading() || self.is_fetching();
+        if let Some(pool) = &self.listeners {
+            // Listening is never urgent: no piece is begun while files
+            // wait to be listed or read.
+            pool.listener.hold.store(indexing, Ordering::Relaxed);
+        }
+        let busy = indexing || self.is_reading() || self.is_fetching() || self.is_hearing();
+        let steps = self.hear_progress.steps.load(Ordering::Relaxed);
+        if steps != self.hear_progress_seen {
+            self.hear_progress_seen = steps;
+            self.status_dirty = true;
+        }
         let steps = self.progress.steps.load(Ordering::Relaxed);
         if steps != self.progress_seen {
             self.progress_seen = steps;
@@ -3945,6 +4571,7 @@ impl Coordinator {
         // that were found in them, and scans that were read.
         let (mut fetch_text, mut fetch_scans, mut fetch_read) = (0usize, 0usize, 0usize);
         let (mut fetch_ok, mut fetch_failed) = (0usize, 0usize);
+        let (mut heard_done, mut heard_ok) = (0usize, 0usize);
         for mark in &self.marks {
             match (mark.lane, mark.state) {
                 (Lane::Text, state) => {
@@ -3972,6 +4599,11 @@ impl Coordinator {
                     // Pictures without words are not failures.
                     fetch_failed += usize::from(state == ContentState::Failed && !mark.picture);
                 }
+                (Lane::Hear, state) => {
+                    // Recordings without words are not failures either.
+                    heard_done += 1;
+                    heard_ok += usize::from(state == ContentState::Indexed);
+                }
             }
         }
         // The table may have moved on since the marks were made.
@@ -3986,6 +4618,8 @@ impl Coordinator {
         let fetch_read = fetch_read.min(counts.online_scans);
         let fetch_ok = fetch_ok.min(fetch_text - fetch_scans + fetch_read);
         let fetch_failed = fetch_failed.min(fetch_text - fetch_scans + fetch_read - fetch_ok);
+        let heard_done = heard_done.min(counts.unheard);
+        let heard_ok = heard_ok.min(heard_done);
         let online_unread = counts.online_unread - fetch_text;
         let online_scans = counts.online_scans + fetch_scans - fetch_read;
         let fetching = self.is_fetching();
@@ -3995,6 +4629,7 @@ impl Coordinator {
             Some(_) => WatchStatus::Active,
         };
         let reading = self.is_reading();
+        let hearing = self.is_hearing();
         let indexing = self.is_indexing();
         let status = Status {
             read_only: false,
@@ -4005,7 +4640,7 @@ impl Coordinator {
             entries,
             folders,
             content_pending: counts.pending - text_done,
-            content_indexed: counts.indexed + text_ok + read_ok + fetch_ok,
+            content_indexed: counts.indexed + text_ok + read_ok + fetch_ok + heard_ok,
             content_failed: counts.failed
                 + (text_done - text_ok - text_scanned)
                 + read_failed
@@ -4046,6 +4681,20 @@ impl Coordinator {
                     None
                 },
                 pages_read: self.progress.pages_read.load(Ordering::Relaxed),
+            },
+            speech: SpeechStatus {
+                enabled: self.config.hears_recordings(),
+                listener: self.listener_name.clone(),
+                problem: self.transcriber_problem.clone(),
+                waiting: counts.unheard - heard_done,
+                listening: hearing,
+                current: if hearing {
+                    self.hear_progress.current.lock().clone()
+                } else {
+                    None
+                },
+                seconds_heard: self.hear_progress.heard_ms.load(Ordering::Relaxed) / 1000,
+                online: counts.online_recordings,
             },
             file_table: match &self.tables {
                 Some(tables) if self.config.ntfs_fast_scan => tables.latest(),
@@ -4099,6 +4748,7 @@ impl Coordinator {
         self.known_watches.store(true, Ordering::Relaxed);
         self.pool = None;
         self.stop_readers();
+        self.stop_listeners();
         self.stop_fetchers(true);
         if !self.content_broken && (!self.marks.is_empty() || self.deletes_pending) {
             self.commit();

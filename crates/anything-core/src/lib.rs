@@ -23,6 +23,7 @@ pub mod pageview;
 pub mod place;
 pub mod query;
 pub mod search;
+pub mod speech;
 pub mod table;
 pub mod text;
 pub mod textmatch;

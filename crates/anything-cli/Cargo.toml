@@ -8,6 +8,12 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = ["speech"]
+# The speech engine that listens to recordings. Building it takes CMake
+# and a C++ compiler; `--no-default-features` builds without.
+speech = ["anything-core/speech"]
+
 [dependencies]
 anstream = "1.0.1"
 anstyle = "1.0.15"

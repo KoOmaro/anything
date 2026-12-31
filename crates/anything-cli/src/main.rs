@@ -11,14 +11,19 @@ use anstyle::{AnsiColor, Style};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 use anything_core::config::{path_is_within, portable_folder, program_file, Config, DataPaths};
-use anything_core::engine::{Engine, EngineOptions, FileTables, Recognition, Status};
+use anything_core::engine::{
+    Engine, EngineOptions, FileTables, Recognition, Status, Transcription,
+};
 use anything_core::extract::{extract_document, ExtractError, ExtractOptions};
-use anything_core::filetypes::{content_kind_for_name, is_ocr_image_name, ContentKind};
+use anything_core::filetypes::{
+    content_kind_for_name, is_ocr_image_name, is_speech_name, ContentKind,
+};
 use anything_core::filters::{self, Filter};
 use anything_core::ntfs::FileTableUse;
 use anything_core::ocr::{self, Recognizer};
 use anything_core::query::{SearchMode, SearchOptions};
 use anything_core::search::{highlight_name, SearchRequest, SortKey};
+use anything_core::speech::{self, Transcriber};
 use anything_core::table::EntryInfo;
 use anything_core::text::{format_count, format_size};
 use anything_core::textmatch::match_lines;
@@ -67,6 +72,9 @@ enum Command {
         /// text recognition now
         #[arg(long)]
         no_ocr: bool,
+        /// Leave recordings for later: do not listen to them now
+        #[arg(long)]
+        no_audio: bool,
     },
     /// Search the index
     Search(SearchArgs),
@@ -88,6 +96,14 @@ enum Command {
     Cloud {
         #[command(subcommand)]
         action: Option<CloudAction>,
+    },
+    /// Show what is done about recordings (voice memos, meetings,
+    /// podcasts), or have them listened to: what is said in them is
+    /// written down by a speech model on this computer, and found like
+    /// any other text
+    Audio {
+        #[command(subcommand)]
+        action: Option<AudioAction>,
     },
     /// List the filters that narrow a search down to a kind of file
     /// (`search --filter NAME`, and the list next to the search box of the
@@ -114,6 +130,10 @@ enum Command {
         /// Do not read scanned pages and pictures (text recognition)
         #[arg(long)]
         no_ocr: bool,
+        /// For a recording: say in front of every line where in the
+        /// recording it is said
+        #[arg(long)]
+        times: bool,
     },
     /// Describe the search syntax
     Syntax,
@@ -153,6 +173,31 @@ enum CloudAction {
         max_size: Option<u64>,
     },
     /// Fetch nothing any more. What was read stays searchable.
+    Off,
+}
+
+#[derive(Subcommand)]
+enum AudioAction {
+    /// Listen to the recordings in the indexed folders, now and from now
+    /// on. It takes a speech model: a GGUF file for transcribe.cpp
+    /// (Whisper, Parakeet and others)
+    On {
+        /// The speech model to listen with. Without this: the one that
+        /// was named before, or the one in the `models` folder next to
+        /// the index
+        #[arg(long, value_name = "FILE")]
+        model: Option<PathBuf>,
+        /// The language that is spoken (`en`, `de`, …); `auto` leaves it
+        /// to the model again
+        #[arg(long, value_name = "CODE")]
+        language: Option<String>,
+        /// Listen to at most this many minutes of one recording; 0 is no
+        /// limit
+        #[arg(long, value_name = "MINUTES")]
+        max_minutes: Option<u32>,
+    },
+    /// Listen to nothing any more. What was heard is remembered, and
+    /// found again when this is switched back on
     Off,
 }
 
@@ -394,12 +439,14 @@ fn main() -> ExitCode {
             exclude,
             names_only,
             no_ocr,
-        } => cmd_index(paths, roots, exclude, names_only, no_ocr),
+            no_audio,
+        } => cmd_index(paths, roots, exclude, names_only, no_ocr, no_audio),
         Command::Search(args) => cmd_search(paths, args),
         Command::Status => cmd_status(paths),
         Command::Roots { action } => cmd_roots(paths, action),
         Command::Exclude { action } => cmd_exclude(paths, action),
         Command::Cloud { action } => cmd_cloud(paths, action),
+        Command::Audio { action } => cmd_audio(paths, action),
         Command::Filters { action } => cmd_filters(&paths, action),
         Command::Rescans { action } => cmd_rescans(paths, action),
         Command::Watch => cmd_watch(paths),
@@ -407,7 +454,8 @@ fn main() -> ExitCode {
             file,
             max_bytes,
             no_ocr,
-        } => cmd_extract(&paths, &file, max_bytes, no_ocr),
+            times,
+        } => cmd_extract(&paths, &file, max_bytes, no_ocr, times),
         Command::Syntax => {
             print!("{SYNTAX}");
             Ok(ExitCode::SUCCESS)
@@ -445,7 +493,14 @@ fn data_paths(cli: &Cli) -> Result<DataPaths, String> {
 }
 
 fn open(paths: DataPaths, read_only: bool, live: bool) -> Result<Engine, String> {
-    open_with(paths, read_only, live, false, Recognition::Detect)
+    open_with(
+        paths,
+        read_only,
+        live,
+        false,
+        Recognition::Detect,
+        Transcription::Detect,
+    )
 }
 
 /// `check_now`: the command is there to bring the index up to date, so
@@ -457,6 +512,7 @@ fn open_with(
     live: bool,
     check_now: bool,
     recognition: Recognition,
+    transcription: Transcription,
 ) -> Result<Engine, String> {
     Engine::open(EngineOptions {
         paths,
@@ -465,6 +521,7 @@ fn open_with(
         live,
         check_now,
         recognition,
+        transcription,
         // Read when this is run by an administrator; a command never asks
         // to become one.
         file_tables: FileTables::System { helper: None },
@@ -515,6 +572,19 @@ fn progress_line(status: &Status) -> String {
             text.push_str(&format!(" · {name}"));
             if *pages > 1 {
                 text.push_str(&format!(" (page {page} of {pages})"));
+            }
+        }
+        parts.push(text);
+    }
+    if status.speech.listening {
+        let mut text = format!(
+            "listening to recordings, {} to go",
+            format_count(status.speech.waiting as u64)
+        );
+        if let Some((name, piece, pieces)) = &status.speech.current {
+            text.push_str(&format!(" · {name}"));
+            if *pieces > 1 {
+                text.push_str(&format!(" (part {piece} of {pieces})"));
             }
         }
         parts.push(text);
@@ -634,6 +704,45 @@ fn follow_progress(engine: &Engine, stop: &AtomicBool) {
     }
 }
 
+/// What is to be said about recordings when a run is over.
+/// `skipped`: listening was left out of this run on request.
+fn print_speech_summary(status: &Status, paths: &DataPaths, skipped: bool) {
+    let heard = &status.speech;
+    if heard.seconds_heard > 0 {
+        println!(
+            "listened to {} of speech{}",
+            speech::clock(heard.seconds_heard * 1000),
+            heard
+                .listener
+                .as_ref()
+                .map(|listener| format!(" with {listener}"))
+                .unwrap_or_default()
+        );
+    }
+    if !heard.enabled {
+        return;
+    }
+    if heard.waiting > 0 {
+        let waiting = format!("{} recordings", format_count(heard.waiting as u64));
+        if skipped {
+            println!("{waiting} wait to be listened to; run `anything-cli index` for that");
+        } else if let Some(problem) = &heard.problem {
+            println!(
+                "{waiting} are not listened to: {problem}. {}",
+                speech::how_to_get_one(paths)
+            );
+        } else {
+            println!("{waiting} wait to be listened to; run `anything-cli index` for that");
+        }
+    }
+    if heard.online > 0 {
+        println!(
+            "{} recordings are kept online and are not fetched to be listened to",
+            format_count(heard.online as u64)
+        );
+    }
+}
+
 /// `ocr_skipped`: text recognition was left out of this run on request.
 fn print_summary(status: &Status, config: &Config, ocr_skipped: bool) {
     println!(
@@ -706,13 +815,20 @@ fn cmd_index(
     exclude: Vec<String>,
     names_only: bool,
     no_ocr: bool,
+    no_audio: bool,
 ) -> CmdResult {
     let recognition = if no_ocr {
         Recognition::Off
     } else {
         Recognition::Detect
     };
-    let engine = open_with(paths, false, false, true, recognition)?;
+    let transcription = if no_audio {
+        Transcription::Off
+    } else {
+        Transcription::Detect
+    };
+    let data_paths = paths.clone();
+    let engine = open_with(paths, false, false, true, recognition, transcription)?;
     if engine.is_read_only() {
         return Err(OWNED_ELSEWHERE.into());
     }
@@ -749,6 +865,7 @@ fn cmd_index(
         println!("interrupted; progress so far is saved");
     }
     print_summary(&status, &engine.config(), no_ocr);
+    print_speech_summary(&status, &data_paths, no_audio);
     println!("done in {:.1} s", started.elapsed().as_secs_f64());
     Ok(if was_interrupted {
         ExitCode::from(130)
@@ -845,7 +962,7 @@ fn cmd_watch(paths: DataPaths) -> CmdResult {
 fn cmd_status(paths: DataPaths) -> CmdResult {
     let config_file = paths.config_file.clone();
     let data_dir = paths.data_dir.clone();
-    let engine = open(paths, true, false)?;
+    let engine = open(paths.clone(), true, false)?;
     let status = engine.status();
     let config = engine.config();
     println!("Configuration:  {}", config_file.display());
@@ -899,6 +1016,9 @@ fn cmd_status(paths: DataPaths) -> CmdResult {
                 ocr::how_to_get_one()
             ),
         }
+    }
+    if config.speech {
+        println!("Recordings:     {}", speech_line(&status, &config, &paths));
     }
     if status.online.files > 0 || config.cloud_read {
         println!("Online files:   {}", online_line(&status, &config));
@@ -963,6 +1083,123 @@ fn online_line(status: &Status, config: &Config) -> String {
         }
     }
     line
+}
+
+/// One line on recordings and who listens to them.
+fn speech_line(status: &Status, config: &Config, paths: &DataPaths) -> String {
+    let waiting = if status.speech.waiting > 0 {
+        format!("; {} waiting", format_count(status.speech.waiting as u64))
+    } else {
+        String::new()
+    };
+    if !config.index_contents {
+        return "not listened to (contents are not indexed)".to_string();
+    }
+    match Transcriber::find(config, paths) {
+        Ok(transcriber) => format!(
+            "listened to with {}{waiting}",
+            transcriber.describe(&config.speech_language)
+        ),
+        Err(missing) => format!(
+            "not listened to: {missing}{waiting}\n                {}",
+            speech::how_to_get_one(paths)
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// audio
+// ---------------------------------------------------------------------------
+
+fn cmd_audio(paths: DataPaths, action: Option<AudioAction>) -> CmdResult {
+    let Some(action) = action else {
+        let engine = open(paths.clone(), true, false)?;
+        let status = engine.status();
+        let config = engine.config();
+        println!(
+            "Listening to recordings: {}",
+            if config.speech { "on" } else { "off" }
+        );
+        if config.speech {
+            println!("Recordings: {}", speech_line(&status, &config, &paths));
+            match config.speech_max_minutes {
+                0 => println!("Of every recording all is listened to, however long it is"),
+                minutes => println!("Of every recording at most {minutes} minutes are listened to"),
+            }
+        } else {
+            println!(
+                "\nRecordings are found by their names. With `anything-cli audio on` what is \
+                 said\nin them is found as well: a speech model on this computer writes it \
+                 down,\none recording at a time, when nothing else is to be indexed. Nothing \
+                 leaves\nthe computer. Music and noise are passed over.\n\n{}",
+                speech::how_to_get_one(&paths)
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    let data_paths = paths.clone();
+    let engine = open(paths, false, false)?;
+    if engine.is_read_only() {
+        return Err(OWNED_ELSEWHERE.into());
+    }
+    let mut config = engine.config();
+    match action {
+        AudioAction::On {
+            model,
+            language,
+            max_minutes,
+        } => {
+            if let Some(model) = model {
+                let model = std::path::absolute(&model)
+                    .map_err(|e| format!("--model {}: {e}", model.display()))?;
+                config.speech_model = model.to_string_lossy().into_owned();
+            }
+            if let Some(language) = language {
+                config.speech_language = match language.trim() {
+                    "auto" => String::new(),
+                    code => code.to_ascii_lowercase(),
+                };
+            }
+            if let Some(minutes) = max_minutes {
+                config.speech_max_minutes = minutes;
+            }
+            // Said before anything is changed: without something to listen
+            // with, switching it on would do nothing.
+            let transcriber = Transcriber::find(&config, &data_paths)
+                .map_err(|missing| format!("{missing}. {}", speech::how_to_get_one(&data_paths)))?;
+            config.speech = true;
+            eprintln!(
+                "listening to recordings with {}",
+                transcriber.describe(&config.speech_language)
+            );
+            if !config.index_contents {
+                eprintln!(
+                    "note: contents are not indexed (the index was made with --names-only), \
+                     so nothing is listened to"
+                );
+            }
+        }
+        AudioAction::Off => {
+            config.speech = false;
+            eprintln!("recordings are not listened to any more");
+        }
+    }
+    engine.set_config(config).map_err(|e| e.to_string())?;
+    let interrupted = install_interrupt_flag();
+    follow_progress(&engine, &interrupted);
+    let was_interrupted = interrupted.load(Ordering::Relaxed);
+    engine.shutdown();
+    if was_interrupted {
+        println!("interrupted; progress so far is saved");
+    }
+    let status = engine.status();
+    print_summary(&status, &engine.config(), false);
+    print_speech_summary(&status, &data_paths, false);
+    Ok(if was_interrupted {
+        ExitCode::from(130)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1577,11 +1814,77 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
 // extract
 // ---------------------------------------------------------------------------
 
-fn cmd_extract(paths: &DataPaths, file: &Path, max_bytes: usize, no_ocr: bool) -> CmdResult {
+/// Print what is said in a recording.
+fn extract_recording(paths: &DataPaths, file: &Path, max_bytes: usize, times: bool) -> CmdResult {
+    let config = Config::load(&paths.config_file);
+    let transcriber = Transcriber::find(&config, paths)
+        .map_err(|missing| format!("{missing}. {}", speech::how_to_get_one(paths)))?;
+    let tty = std::io::stderr().is_terminal();
+    let progress = |piece: u32, pieces: u32| {
+        if tty {
+            eprint!("\r\x1b[2Klistening: part {piece} of {pieces}");
+            let _ = std::io::stderr().flush();
+        }
+    };
+    let heard = speech::hear_file(
+        file,
+        &transcriber,
+        &config.speech_language,
+        config.effective_speech_threads(),
+        config.speech_max_minutes as u64 * 60_000,
+        progress,
+    );
+    if tty {
+        eprint!("\r\x1b[2K");
+        let _ = std::io::stderr().flush();
+    }
+    let heard = heard.map_err(|e| match e {
+        ExtractError::Unavailable(why) => why,
+        e => format!("{}: {e}", file.display()),
+    })?;
+    let mut out = std::io::stdout().lock();
+    let mut written = 0;
+    for (piece, words) in &heard.pieces {
+        if written >= max_bytes {
+            break;
+        }
+        let line = if times {
+            format!("[{}] {words}\n", speech::clock(piece.start_ms as u64))
+        } else {
+            format!("{words}\n")
+        };
+        written += line.len();
+        let _ = out.write_all(line.as_bytes());
+    }
+    drop(out);
+    let plan = &heard.plan;
+    eprintln!(
+        "note: {} of speech in {}{} of recording, heard with {}",
+        speech::clock(plan.speech_ms()),
+        if plan.cut_short { "the first " } else { "" },
+        speech::clock(plan.duration_ms),
+        transcriber.describe(&config.speech_language)
+    );
+    if let Some(problem) = &heard.problem {
+        eprintln!("note: not all of it could be listened to ({problem})");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_extract(
+    paths: &DataPaths,
+    file: &Path,
+    max_bytes: usize,
+    no_ocr: bool,
+    times: bool,
+) -> CmdResult {
     let name = file
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("invalid file name")?;
+    if content_kind_for_name(name).is_none() && is_speech_name(name) {
+        return extract_recording(paths, file, max_bytes, times);
+    }
     let kind = content_kind_for_name(name)
         .or_else(|| is_ocr_image_name(name).then_some(ContentKind::Image))
         .unwrap_or(ContentKind::Text);

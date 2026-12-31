@@ -19,6 +19,11 @@
 //! reached from the worker: for that one, the worker makes the picture and
 //! the program's own process has it read.
 //!
+//! And the worker listens to recordings (see [`crate::speech`]): decoding
+//! an arbitrary sound file is parsing one, and a speech model that is
+//! damaged takes the process with it. The model stays loaded in the worker
+//! from one piece of a recording to the next.
+//!
 //! A program that cannot be started a second time, as an app for Android
 //! cannot, brings a small one along that does nothing but [`run`].
 
@@ -35,6 +40,7 @@ use crate::filetypes::ContentKind;
 use crate::ocr::picture::{self, Gray};
 use crate::ocr::{PageText, RecognizedPage, Recognizer};
 use crate::pageview::{self, PageView};
+use crate::speech::{self, sound, Detector, Piece, Plan, Transcriber};
 
 /// First command-line argument that turns the executable into a worker.
 pub const WORKER_ARG: &str = "--anything-worker";
@@ -58,12 +64,24 @@ const OP_VIEW: u8 = 0x81;
 /// Operation code for a page as the picture a recogniser is given.
 const OP_PICTURE: u8 = 0x82;
 
+/// Operation code for finding where somebody speaks in a recording.
+const OP_SURVEY: u8 = 0x83;
+/// Operation code for what is said in a piece of a recording.
+const OP_HEAR: u8 = 0x84;
+/// Operation code for a piece of a recording as the sound a transcriber
+/// is given.
+const OP_SOUND: u8 = 0x85;
+
 /// Fixed part of a request: operation, a number, length of the extra data.
 const REQUEST_HEAD: usize = 1 + 8 + 4;
 
 /// Time allowed for recognising one page. A dense page takes a few seconds;
 /// a slow computer reading three languages takes a few more.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Time allowed for listening to one piece of a recording, which is half
+/// a minute of it at most. Loading the model is part of the first.
+const PIECE_TIMEOUT: Duration = Duration::from_secs(600);
 
 // ---------------------------------------------------------------------------
 // Worker side
@@ -192,6 +210,12 @@ fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
             view_request(path, number as u32, extra).map(|view| view.encode())
         } else if op == OP_PICTURE {
             picture_guarded(path, number as u32).map(|loaded| encode_picture(&loaded))
+        } else if op == OP_SURVEY {
+            survey_request(path, number, extra).map(|plan| plan.encode())
+        } else if op == OP_HEAR {
+            hear_request(path, number, extra).map(String::into_bytes)
+        } else if op == OP_SOUND {
+            sound_request(path, number, extra).map(|samples| encode_sound(&samples))
         } else {
             // A document kept open for its pages is in the way now.
             picture::forget_pdf();
@@ -294,6 +318,97 @@ fn recognize_picture_guarded(
         recognizer.recognize(picture, languages)
     }))
     .unwrap_or_else(|payload| Err(ExtractError::Panic(panic_message(payload))))
+}
+
+/// A piece of a recording as a request names it: where it begins and
+/// ends, in one number.
+fn piece_number(piece: Piece) -> u64 {
+    piece.start_ms as u64 | (piece.end_ms as u64) << 32
+}
+
+fn piece_of(number: u64) -> Piece {
+    Piece {
+        start_ms: number as u32,
+        end_ms: (number >> 32) as u32,
+    }
+}
+
+/// What a request for a piece carries besides the piece: whether it is the
+/// last one of its recording, and for [`OP_HEAR`] who listens and how.
+fn encode_listener(last: bool, listener: Option<(&Transcriber, &str, usize)>) -> Vec<u8> {
+    let mut extra = vec![u8::from(last)];
+    if let Some((transcriber, language, threads)) = listener {
+        extra.extend_from_slice(
+            format!("{threads}\n{language}\n{}", transcriber.to_spec()).as_bytes(),
+        );
+    }
+    extra
+}
+
+fn decode_listener(extra: &[u8]) -> Option<(bool, Transcriber, String, usize)> {
+    let (last, rest) = extra.split_first()?;
+    let mut lines = std::str::from_utf8(rest).ok()?.splitn(3, '\n');
+    let threads = lines.next()?.parse().ok()?;
+    let language = lines.next()?.to_string();
+    Some((
+        *last != 0,
+        Transcriber::from_spec(lines.next()?)?,
+        language,
+        threads,
+    ))
+}
+
+/// In this process; a panic in a decoder or in the engine becomes an error.
+fn guarded<T>(work: impl FnOnce() -> Result<T, ExtractError>) -> Result<T, ExtractError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+        // Whatever was open may be in no state to be used again.
+        sound::forget();
+        Err(ExtractError::Panic(panic_message(payload)))
+    })
+}
+
+fn survey_guarded(path: &Path, detector: &Detector, limit_ms: u64) -> Result<Plan, ExtractError> {
+    guarded(|| speech::voice::survey(path, detector, limit_ms))
+}
+
+fn sound_guarded(path: &Path, piece: Piece, last: bool) -> Result<Vec<f32>, ExtractError> {
+    guarded(|| sound::clip(path, piece.start_ms as u64, piece.end_ms as u64, last))
+}
+
+fn survey_request(path: &Path, limit_ms: u64, extra: &[u8]) -> Result<Plan, ExtractError> {
+    let detector = std::str::from_utf8(extra)
+        .ok()
+        .and_then(Detector::from_spec)
+        .ok_or_else(|| ExtractError::Parse("unknown speech detector".into()))?;
+    survey_guarded(path, &detector, limit_ms)
+}
+
+fn hear_request(path: &Path, number: u64, extra: &[u8]) -> Result<String, ExtractError> {
+    let (last, transcriber, language, threads) =
+        decode_listener(extra).ok_or_else(|| ExtractError::Parse("unknown transcriber".into()))?;
+    let samples = sound_guarded(path, piece_of(number), last)?;
+    transcriber.transcribe(&samples, &language, threads)
+}
+
+fn sound_request(path: &Path, number: u64, extra: &[u8]) -> Result<Vec<f32>, ExtractError> {
+    let last = extra.first().is_some_and(|flag| *flag != 0);
+    sound_guarded(path, piece_of(number), last)
+}
+
+fn encode_sound(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 4);
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+fn decode_sound(body: &[u8]) -> Option<Vec<f32>> {
+    body.len().is_multiple_of(4).then(|| {
+        body.chunks_exact(4)
+            .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+            .collect()
+    })
 }
 
 fn encode_document(document: &Extracted) -> Vec<u8> {
@@ -587,6 +702,49 @@ impl WorkerClient {
         decode_picture(&body).ok_or(ExtractError::Crashed)
     }
 
+    /// Where somebody speaks in a recording.
+    pub fn survey(
+        &mut self,
+        path: &Path,
+        detector: &Detector,
+        limit_ms: u64,
+        timeout: Duration,
+    ) -> Result<Plan, ExtractError> {
+        let request = encode_request(OP_SURVEY, limit_ms, detector.to_spec().as_bytes(), path);
+        let body = self.call(&request, timeout)?;
+        Plan::decode(&body).ok_or(ExtractError::Crashed)
+    }
+
+    /// What is said in a piece of a recording. `last`: no more of this
+    /// recording is asked for.
+    pub fn hear(
+        &mut self,
+        path: &Path,
+        piece: Piece,
+        last: bool,
+        listener: (&Transcriber, &str, usize),
+        timeout: Duration,
+    ) -> Result<String, ExtractError> {
+        let extra = encode_listener(last, Some(listener));
+        let request = encode_request(OP_HEAR, piece_number(piece), &extra, path);
+        let body = self.call(&request, timeout)?;
+        Ok(lossy_string(&body))
+    }
+
+    /// A piece of a recording as a transcriber is given it.
+    pub(crate) fn sound(
+        &mut self,
+        path: &Path,
+        piece: Piece,
+        last: bool,
+        timeout: Duration,
+    ) -> Result<Vec<f32>, ExtractError> {
+        let extra = encode_listener(last, None);
+        let request = encode_request(OP_SOUND, piece_number(piece), &extra, path);
+        let body = self.call(&request, timeout)?;
+        decode_sound(&body).ok_or(ExtractError::Crashed)
+    }
+
     /// Whether there is a worker to be had: the program can be started, and
     /// answers. For a program that would rather read documents itself than
     /// not at all where its worker does not run.
@@ -680,6 +838,14 @@ pub fn timeout_for(size: u64) -> Duration {
     Duration::from_secs((30 + megabytes * 2).min(300))
 }
 
+/// Time allowed for going through a recording of `size` bytes once. It is
+/// decoded hundreds of times faster than it plays, but an hour of
+/// uncompressed sound is most of a gigabyte.
+pub fn survey_timeout_for(size: u64) -> Duration {
+    let megabytes = size >> 20;
+    Duration::from_secs((60 + megabytes).min(1800))
+}
+
 /// Extracts text either in-process or through a worker process.
 pub struct Extractor {
     worker: Option<WorkerClient>,
@@ -745,6 +911,54 @@ impl Extractor {
             None => recognize_guarded(recognizer, path, page, languages),
         }
     }
+
+    /// Where somebody speaks in the recording at `path` (of `size` bytes),
+    /// in its first `limit_ms` at most (0: in all of it).
+    pub fn survey(
+        &mut self,
+        path: &Path,
+        size: u64,
+        detector: &Detector,
+        limit_ms: u64,
+    ) -> Result<Plan, ExtractError> {
+        match &mut self.worker {
+            Some(worker) => worker.survey(path, detector, limit_ms, survey_timeout_for(size)),
+            None => survey_guarded(path, detector, limit_ms),
+        }
+    }
+
+    /// What is said in a piece of a recording. `last`: no more of this
+    /// recording is asked for, and it need not be kept open.
+    pub fn hear(
+        &mut self,
+        path: &Path,
+        piece: Piece,
+        last: bool,
+        transcriber: &Transcriber,
+        language: &str,
+        threads: usize,
+    ) -> Result<String, ExtractError> {
+        match &mut self.worker {
+            // A transcriber that the program brought along lives in this
+            // process, and listens here. The sound it is given is made
+            // where nothing that goes wrong with it does any harm.
+            Some(worker) if transcriber.is_hosted() => {
+                let samples = worker.sound(path, piece, last, PIECE_TIMEOUT)?;
+                transcriber.transcribe(&samples, language, threads)
+            }
+            Some(worker) => worker.hear(
+                path,
+                piece,
+                last,
+                (transcriber, language, threads),
+                PIECE_TIMEOUT,
+            ),
+            None => {
+                let samples = sound_guarded(path, piece, last)?;
+                transcriber.transcribe(&samples, language, threads)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -799,6 +1013,80 @@ mod tests {
             ExtractError::Parse(message) if message.contains("recogniser")
         ));
         assert!(read_response(&mut stream).is_err());
+    }
+
+    #[test]
+    fn recordings_are_listened_to_on_request() {
+        use crate::speech::sound::tests::{tone, write_wav};
+        let tmp = tempfile::tempdir().unwrap();
+        let memo = tmp.path().join("mémo.wav");
+        // A second of nothing, three of a tone, two of nothing.
+        let mut samples = vec![0.0; 16_000];
+        samples.extend(tone(16_000, 220.0, 3.0));
+        samples.extend(vec![0.0; 32_000]);
+        write_wav(&memo, 16_000, &samples);
+        let notes = tmp.path().join("notes.mp3");
+        std::fs::write(&notes, "nothing to hear in this").unwrap();
+        let piece = Piece {
+            start_ms: 1_500,
+            end_ms: 2_500,
+        };
+        let loudness = Detector::Loudness.to_spec();
+        let model = tmp.path().join("no such model.gguf");
+        let transcriber = Transcriber::from_spec(&format!(
+            "model\t{}\t{}\tnone\tnone",
+            model.display(),
+            model.display()
+        ))
+        .unwrap();
+
+        let mut requests = Vec::new();
+        requests.extend(encode_request(OP_SURVEY, 0, loudness.as_bytes(), &memo));
+        requests.extend(encode_request(OP_SURVEY, 2_000, loudness.as_bytes(), &memo));
+        requests.extend(encode_request(OP_SURVEY, 0, b"by smell", &memo));
+        requests.extend(encode_request(OP_SURVEY, 0, loudness.as_bytes(), &notes));
+        let sound = encode_listener(true, None);
+        requests.extend(encode_request(OP_SOUND, piece_number(piece), &sound, &memo));
+        let hear = encode_listener(false, Some((&transcriber, "en", 2)));
+        requests.extend(encode_request(OP_HEAR, piece_number(piece), &hear, &memo));
+        requests.extend(encode_request(OP_HEAR, piece_number(piece), b"\0?", &memo));
+        let mut responses = Vec::new();
+        serve(&mut Cursor::new(requests), &mut responses).unwrap();
+        let mut stream = Cursor::new(responses);
+        let mut next = || read_response(&mut stream).unwrap();
+        let failure = |(code, body): (u8, Vec<u8>)| {
+            ExtractError::from_code(code, String::from_utf8(body).unwrap())
+        };
+
+        // Where there is something to hear, all of it and the beginning.
+        let (code, body) = next();
+        assert_eq!(code, 0);
+        let plan = Plan::decode(&body).unwrap();
+        assert_eq!((plan.duration_ms, plan.cut_short), (6_000, false));
+        assert_eq!(plan.pieces.len(), 1, "{plan:?}");
+        assert!((600..=1_000).contains(&plan.pieces[0].start_ms), "{plan:?}");
+        assert!((4_000..=4_400).contains(&plan.pieces[0].end_ms), "{plan:?}");
+        let (code, body) = next();
+        assert_eq!(code, 0);
+        let plan = Plan::decode(&body).unwrap();
+        assert_eq!((plan.duration_ms, plan.cut_short), (2_000, true));
+        // A detector there is none of, and a file that is no recording.
+        assert!(matches!(failure(next()), ExtractError::Parse(m) if m.contains("detector")));
+        assert!(matches!(failure(next()), ExtractError::Parse(_)));
+        // The sound of a piece: a second of the tone.
+        let (code, body) = next();
+        assert_eq!(code, 0);
+        let heard = decode_sound(&body).unwrap();
+        assert_eq!(heard.len(), 16_000);
+        let crossings = heard
+            .windows(2)
+            .filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0)
+            .count();
+        assert!((218..=222).contains(&crossings), "{crossings}");
+        // A model that is not there is the transcriber's fault, not the
+        // recording's; a request that makes no sense is nobody's.
+        assert!(matches!(failure(next()), ExtractError::Unavailable(_)));
+        assert!(matches!(failure(next()), ExtractError::Parse(m) if m.contains("transcriber")));
     }
 
     #[test]

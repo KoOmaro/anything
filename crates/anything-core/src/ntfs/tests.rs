@@ -903,6 +903,7 @@ fn options(index_hidden: bool) -> WalkOptions {
         index_contents: true,
         index_unknown_as_text: true,
         read_pictures: false,
+        hear_recordings: false,
         max_file_size: 64 << 20,
     }
 }

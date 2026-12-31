@@ -23,6 +23,9 @@ impl Log for Logger {
         let target = metadata.target();
         if target.starts_with("anything") {
             metadata.level() <= self.level
+        } else if target.starts_with("symphonia") {
+            // The sound decoders warn about every tag they pass over.
+            metadata.level() <= Level::Error
         } else if target.starts_with("zbus") {
             // The D-Bus library warns about services that a desktop need
             // not have, and about its own connection closing at exit.

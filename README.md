@@ -43,6 +43,10 @@ PowerPoint, OpenDocument, RTF, e-books, web pages, plain text and source code
 - **Reads scans, too.** Scanned PDFs, faxes, photographed letters and
   screenshots are read by text recognition (OCR) in the background, with
   what Windows and macOS have built in or with Tesseract on Linux.
+- **Listens to recordings, if you like.** Voice memos, meetings and
+  podcasts are found by what is said in them: a speech model on your
+  computer writes it down, when nothing else is to be indexed. (New, and
+  switched on from the command line for now.)
 - **Cloud folders without the download.** Files that OneDrive, Google
   Drive, iCloud Drive or Dropbox keep online are found by name without
   being fetched — and, if you say so, by what is in them: each is fetched
@@ -234,10 +238,15 @@ cargo build --release
 # target/release/anything-cli  the command line tool
 ```
 
-No system packages are required to build on Linux or Windows; on a Mac, the
-Xcode command line tools (`xcode-select --install`). There,
-`packaging/macos/package.sh target/release` makes `Anything.app` of the two
-programs.
+Besides Rust this takes [CMake](https://cmake.org) (3.16 or newer) and a
+C++ compiler, for the speech engine that [listens to
+recordings](#recordings): `sudo apt install cmake g++` on Debian and
+Ubuntu, the Visual Studio build tools with their CMake on Windows, the
+Xcode command line tools (`xcode-select --install`) and `brew install
+cmake` on a Mac. `cargo build --release --no-default-features` builds
+without the speech engine, and then needs no more than Rust on Linux and
+Windows. On a Mac, `packaging/macos/package.sh target/release` makes
+`Anything.app` of the two programs.
 
 ## Using Anything
 
@@ -884,6 +893,7 @@ same page asks once, when you want it to.
 | Text | `txt` `md` `rst` `log` `csv` `tsv` `json` `xml` `yaml` `toml` `ini` `tex` `srt` `eml` `ics` `svg` and about 60 more |
 | Source code | over 200 extensions: C, C++, C#, Java, Kotlin, Python, Rust, Go, JavaScript, TypeScript, PHP, Ruby, Swift, shell, SQL, … |
 | Scans and pictures | scanned pages of `pdf` files; `jpg` `jpeg` `png` `tif` `tiff` `bmp` `gif` `webp` — see [below](#scanned-documents-and-pictures) |
+| Recordings | what is said in `mp3` `m4a` `m4b` `aac` `wav` `flac` `ogg` `oga` `opus` `aiff` `caf` `mka` — once you switch it on; see [below](#recordings) |
 | Anything else | found by name; read as text when it turns out to be text |
 
 Text files may be UTF-8, UTF-16 or a legacy encoding such as Windows-1252 or
@@ -949,6 +959,72 @@ letters and faxes searchable too.
 What was recognised is kept next to the index, so rebuilding the index, or
 meeting a copy of the same file somewhere else, costs no second reading.
 Like everything else, text recognition happens on your computer only.
+
+### Recordings
+
+A voice memo, a recorded meeting, an interview, a lecture, a podcast: what
+is said in them can be searched like any other text. A speech model on
+your computer listens to each recording once and writes down what it
+hears. This is new, off until you ask for it, and for now switched on
+from the command line.
+
+```sh
+anything-cli audio on --model ~/Downloads/whisper-base-Q8_0.gguf
+anything-cli audio                 # what is being done about recordings
+anything-cli audio off
+```
+
+- **It takes a speech model.** Anything listens with
+  [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), which
+  is part of the program, and a model in its format (one `.gguf` file),
+  which is not: models are tens to hundreds of megabytes, and which one
+  suits depends on your languages and your computer. Whisper *base* (about
+  85 MB) is a reasonable start for many languages; Whisper *small* and
+  Parakeet hear more exactly and take longer. Ready-made files are at
+  [huggingface.co/handy-computer](https://huggingface.co/handy-computer).
+  Name the file with `--model`, or put it into the `models` folder
+  [next to the index](#where-things-are-kept), where a single model is
+  found by itself.
+- **Everything else comes first.** Listening is slow next to reading: a
+  minute of talk takes some seconds on one core. So recordings are listened
+  to one at a time, the newest first, on a quarter of the processor's
+  cores and at low priority — and only while there is nothing to scan or
+  read: the listener checks every half-minute of sound, and stands back
+  when a file has changed. Searching is as fast as ever while it works.
+  Stop whenever you like; it carries on at the place in the recording
+  where it stopped.
+- **Music is passed over.** Before the model listens, a small detector
+  goes through the recording for where somebody speaks. Music, noise and
+  silence are not handed to the model, which would otherwise make up
+  words for them; a song is over in a second or two. Singing mostly
+  counts as music. A large music collection is still gone through once —
+  to spare that, have its folder found by name only:
+  `anything-cli roots add ~/Music --names-only`.
+- **What you find.** A recording is found by words that are said in it,
+  alone or together with words in its name: `budget ext:m4a`,
+  `content:"fuel cell"`. The result shows the sentence. Where in the
+  recording it is said, Anything does not show yet;
+  `anything-cli extract --times memo.m4a` prints the whole of it with
+  times.
+- **Language.** Models that know many languages find out by themselves
+  which is spoken. If yours gets it wrong, say it:
+  `anything-cli audio on --language de` (`auto` leaves it to the model
+  again). A model for one language only needs nothing.
+- **Limits.** The first four hours of a recording are listened to
+  (`--max-minutes`, 0 for no limit). Files under 8 KB are left alone, and
+  so are `wma`, `amr`, MIDI and the sound of video files, which are found
+  by name as before. Recordings that a cloud keeps online are not fetched
+  to be listened to. What a model writes down is what it heard: names and
+  rare words come out wrong now and then, more so with a small model and
+  a bad recording.
+- **Another model or language** applies to what is listened to from then
+  on. To have everything listened to again, switch off and on:
+  `anything-cli audio off`, then `audio on` with the new model.
+
+What was heard is kept next to the index, so rebuilding the index, meeting
+a copy of the same recording, or switching this off and on again costs no
+second listening. Nothing leaves your computer: no recording, and no word
+of one.
 
 ### Cloud folders
 
@@ -1277,11 +1353,13 @@ anything-cli exclude                         # list the excluded folders; `exclu
 anything-cli index ~ --exclude ~/Downloads   # add a folder, leaving one in it out from the start
 anything-cli cloud                           # files that cloud storage keeps online, and the cloud folders on this computer
 anything-cli cloud on --max-size 100         # read their contents too: fetch each once, read it, give it back; `cloud off` stops
+anything-cli audio on --model whisper-base-Q8_0.gguf   # find what is said in recordings: a speech model listens to them; `audio off` stops
 anything-cli rescans off                     # look for changes only when asked (`index` asks); `rescans on` at every start again
 anything-cli --portable index /media/me/STICK/Photos   # keep settings and index in `anything-data` next to the program, from now on
 anything-cli watch                           # keep the index current until Ctrl-C
 anything-cli index --no-ocr ~/Scans          # the same, leaving text recognition for a later run
 anything-cli extract report.pdf              # print the text Anything reads from a file, scans included
+anything-cli extract --times memo.m4a        # what is said in a recording, with where in it
 anything-cli syntax                          # the search syntax
 ```
 
@@ -1396,7 +1474,9 @@ else](#on-a-removable-drive).
 In the index folder, `fetched` holds the copy of the one file from [a
 cloud folder](#cloud-folders) that is being read just then, and nothing
 the rest of the time, and `checked.json` says when each indexed folder was
-last gone through for changes.
+last gone through for changes. `models` is where a speech model for
+[recordings](#recordings) is looked for, and `speech` holds what was heard
+in them, with the small model that tells speech from everything else.
 
 The index can always be deleted; it is rebuilt on the next start.
 
@@ -1460,6 +1540,9 @@ The workspace has three crates:
 | `crates/anything-core` | the engine: scanning, text extraction, both indexes, the query language, search |
 | `crates/anything-cli` | `anything-cli` |
 | `crates/anything-gui` | `anything`, the window (egui) |
+
+The tests that listen to a recording with a real speech model skip
+themselves unless `ANYTHING_TEST_SPEECH_MODEL` names one (a `.gguf` file).
 
 The documents used by the tests are in `crates/anything-core/tests/fixtures`
 and can be regenerated with `scripts/make_fixtures.py` (documents),

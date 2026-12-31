@@ -762,6 +762,91 @@ Not done: Google's own documents (`.gdoc` and the like) are pointers, not
 files, and reading them would take the Drive API. Ranges of a file are not
 fetched; the parsers want whole files.
 
+## Listening to recordings (`speech/`)
+
+What is said in a voice memo, a recorded meeting or a podcast is text that
+no parser can take out of the file: a speech model has to listen to it,
+and that takes the processor seconds for every minute of sound. It is the
+business of a fourth lane, which is off unless the configuration asks for
+it (`Config::speech`), and which is built so that nothing else waits for
+it.
+
+```text
+  the walk                       fourth lane (one thread)
+  ────────                       ────────────────────────
+  memo.m4a ─▶ `Audio`,           decode ─▶ where does somebody speak? ─▶ plan
+              `Pending`                                                   │
+                                 for every piece of the plan  ◀───────────┘
+                                   (when nothing else is going on):
+                                 decode the piece ─▶ speech model ─▶ words
+                                                                       │
+                                 all of them, a line a piece ─▶ index ◀┘
+```
+
+- **Which files** (`filetypes.rs`, `walk.rs`). The kinds of sound file
+  that are decoded (`SPEECH_EXTS`) get `ContentKind::Audio` while the lane
+  is on, and no kind at all while it is off: then they are what they
+  always were, files found by name. They wait as `Pending`, and
+  `FileTable::pending_content` leaves them out, so the first lane never
+  sees them.
+- **Sound** (`speech/sound.rs`). `symphonia` and, for Opus, a decoder that
+  plugs into it decode to mono at 16 kHz, which is what speech models take.
+  A recording is never in memory whole: it is gone through a packet at a
+  time, and a stretch from the middle is reached by seeking. Where a
+  packet belongs is taken from the packet, less what the encoder put in
+  front of the recording, so that a stretch that is gone to is, sample for
+  sample, the stretch that is come to from the beginning — the tests hold
+  every format to that.
+- **Where somebody speaks** (`speech/voice.rs`). Most of what is in a
+  folder of sound is not speech, and a speech model that is given music
+  invents words for it. So a recording is first gone through by a small
+  model that says for every 32 ms how likely it is speech (Silero VAD,
+  1.2 MB, part of the program). Music, noise and silence stay near nought
+  and cost a pass of decoding; speech becomes *pieces* of at most 28
+  seconds — stretches joined where they are close, cut at their quietest
+  point where they are long — because that is what a model takes at once.
+  The thresholds are low on purpose: speech on a bad line scores between
+  the two, and a piece too many costs seconds, a piece too few costs what
+  was said.
+- **Listening** (`speech/builtin.rs`). The pieces go to
+  [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), which
+  runs Whisper, Parakeet and other models from one GGUF file on the
+  processor. It is the one part of the program that is not Rust; it is
+  behind the cargo feature `speech`, which both programs have on by
+  default, and without which everything else is built as it was. The
+  model is not part of the program: `Transcriber::find` takes the one the
+  configuration names, or the one in `models/` in the data directory, and
+  says what is missing where there is none. A program built on the engine
+  can bring its own transcriber instead (`HostTranscriber`), which is also
+  how the tests listen.
+- **Remembering** (`speech/cache.rs`). The plan and every piece that was
+  heard are appended to a small file under `speech/` in the data
+  directory, named by what the recording is (its size and samples of its
+  contents) and by who listened (the model and the language). A recording
+  that was interrupted carries on at the piece where it stopped, and a
+  copy, a rebuilt index or switching the lane off and on cost no second
+  listening. The times of the pieces are kept with them.
+- **Scheduling** (`engine.rs`). One recording at a time, the newest first,
+  on a quarter of the cores. Before every piece, and before the pass
+  that finds the pieces (which goes through sound some hundred times as
+  fast as it plays), the thread asks whether the first lane has anything
+  to do — a scan, files to read, a commit — and waits while it has:
+  listening is never more than one piece in the way, and it is the worker
+  process, at low priority, that does it. What
+  comes of a recording replaces its document in the content index and the
+  row goes to `Indexed`, or to `Failed` where nothing was said, which is
+  not counted as a failure. Commits are spaced out as for the second
+  lane.
+- **Isolation.** Decoding, the detector and the model run in the worker
+  process (`OP_SURVEY`, `OP_HEAR`), with a time limit for each request. A
+  model that cannot be loaded, or that fails on one recording after the
+  other, is the transcriber's fault and not the recordings': the lane
+  stops, says why in the status, and the recordings wait.
+
+Not done yet: a place for all this in the window (it is switched on with
+`anything-cli audio on`, and the window's engine then listens too), times
+in the results, and fetching recordings that a cloud keeps online.
+
 ## Showing pages (`pageview.rs`)
 
 The preview shows a PDF or a picture as it looks, and marks the matches on
@@ -1203,6 +1288,17 @@ takes notes.
   lane, mostly with a stand-in for Tesseract (a shell script) so that the
   order of work, the cache and the failure cases can be told exactly.
   Without a recogniser the tests that need one skip themselves.
+- `crates/anything-core/tests/hearing.rs` drives the fourth lane with a
+  stand-in for the speech model: the recordings are tones, and the
+  stand-in "hears" a word for each pitch and notes every call, so that the
+  order of work, the cache, the limit and the rule that everything else
+  comes first can be told exactly. The detector is tested on twelve
+  seconds of real speech in six formats (`tests/fixtures/speech`), which
+  `speech/sound.rs` also uses to check that seeking lands on the sample.
+  A speech model is too large to be part of the tests; where
+  `ANYTHING_TEST_SPEECH_MODEL` names one, the engine and `anything-cli`
+  listen with it for real, and otherwise those tests say that they were
+  skipped.
 - The reader of NTFS file tables (`ntfs/tests.rs`) is tested three ways:
   with records and whole small volumes built byte by byte, including the
   damaged and the absurd; with images of real volumes made by another

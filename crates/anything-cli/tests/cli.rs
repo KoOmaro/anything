@@ -1096,6 +1096,153 @@ fn scans_and_pictures_are_read() {
 }
 
 #[test]
+fn recordings_are_listened_to_on_request() {
+    let sandbox = Sandbox::new();
+    for kind in ["mp3", "opus"] {
+        let name = format!("radio.{kind}");
+        std::fs::copy(
+            fixtures().join("speech").join(&name),
+            sandbox.docs.join(&name),
+        )
+        .unwrap();
+    }
+    let recording = sandbox.docs.join("radio.mp3");
+    let recording = recording.to_str().unwrap();
+    let stderr = |output: &Output| String::from_utf8_lossy(&output.stderr).into_owned();
+    let nothing: [&str; 0] = [];
+
+    // Not asked for: recordings are found by their names, as ever.
+    sandbox.index();
+    let shown = sandbox.ok(&["audio"]);
+    assert!(shown.contains("Listening to recordings: off"), "{shown}");
+    assert!(shown.contains("audio on"), "{shown}");
+    assert!(!sandbox.ok(&["status"]).contains("Recordings:"));
+    assert_eq!(sandbox.names(&["radio"]), ["radio.mp3", "radio.opus"]);
+    assert_eq!(sandbox.names(&["-c", "houston"]), nothing);
+
+    // A build without the speech engine says so, whatever it is given.
+    let pretend = sandbox.data.join("pretend.gguf");
+    std::fs::create_dir_all(&sandbox.data).unwrap();
+    std::fs::write(&pretend, "not a model").unwrap();
+    let pretend = pretend.to_str().unwrap();
+    if !cfg!(feature = "speech") {
+        for args in [
+            &["audio", "on"][..],
+            &["audio", "on", "--model", pretend],
+            &["extract", recording],
+        ] {
+            let built_without = sandbox.run(args);
+            assert_eq!(built_without.status.code(), Some(2), "{args:?}");
+            assert!(
+                stderr(&built_without).contains("no speech engine"),
+                "{}",
+                stderr(&built_without)
+            );
+        }
+        assert!(sandbox.ok(&["audio"]).contains("recordings: off"));
+        return;
+    }
+
+    // Nothing to listen with: said, with what to do, and nothing changes.
+    let none = sandbox.run(&["audio", "on"]);
+    assert_eq!(none.status.code(), Some(2));
+    assert!(
+        stderr(&none).contains("no speech model"),
+        "{}",
+        stderr(&none)
+    );
+    assert!(stderr(&none).contains("--model"), "{}", stderr(&none));
+    assert!(sandbox.ok(&["audio"]).contains("recordings: off"));
+    let unheard = sandbox.run(&["extract", recording]);
+    assert_eq!(unheard.status.code(), Some(2));
+    assert!(
+        stderr(&unheard).contains("no speech model"),
+        "{}",
+        stderr(&unheard)
+    );
+    let gone = sandbox.run(&["audio", "on", "--model", "/no/such/model.gguf"]);
+    assert_eq!(gone.status.code(), Some(2));
+
+    // A file that is called a model and is none.
+    // It is tried, found to be none, and the recordings wait: they are
+    // not at fault. (Where somebody speaks is found without the model, in
+    // the worker process.)
+    let summary = sandbox.ok(&["audio", "on", "--model", pretend, "--language", "EN"]);
+    assert!(
+        summary.contains("2 recordings are not listened to") && summary.contains("pretend.gguf"),
+        "{summary}"
+    );
+    let shown = sandbox.ok(&["audio"]);
+    assert!(shown.contains("Listening to recordings: on"), "{shown}");
+    assert!(shown.contains("pretend (English)"), "{shown}");
+    assert!(shown.contains("at most 240 minutes"), "{shown}");
+    let status = sandbox.ok(&["status"]);
+    assert!(
+        status.contains("Recordings:") && status.contains("2 waiting"),
+        "{status}"
+    );
+    assert_eq!(sandbox.names(&["radio"]), ["radio.mp3", "radio.opus"]);
+    let unheard = sandbox.run(&["extract", recording]);
+    assert_eq!(unheard.status.code(), Some(2));
+    assert!(
+        stderr(&unheard).contains("pretend.gguf"),
+        "{}",
+        stderr(&unheard)
+    );
+    // Left for later on request.
+    let summary = sandbox.ok(&["index", "--no-audio"]);
+    assert!(
+        summary.contains("2 recordings wait to be listened to"),
+        "{summary}"
+    );
+
+    sandbox.ok(&["audio", "off"]);
+    assert!(sandbox.ok(&["audio"]).contains("recordings: off"));
+    assert!(!sandbox.ok(&["status"]).contains("Recordings:"));
+
+    // With a speech model, where one is named (it is tens of megabytes at
+    // least, and not part of the tests): what is said is found.
+    let Some(model) = std::env::var_os("ANYTHING_TEST_SPEECH_MODEL") else {
+        eprintln!("skipped: ANYTHING_TEST_SPEECH_MODEL names no speech model");
+        return;
+    };
+    let model = model.to_str().unwrap();
+    let summary = sandbox.ok(&["audio", "on", "--model", model, "--max-minutes", "0"]);
+    assert!(summary.contains("listened to 0:"), "{summary}");
+    assert!(!summary.contains("not listened to"), "{summary}");
+    assert_eq!(
+        sandbox.names(&["-c", "houston"]),
+        ["radio.mp3", "radio.opus"]
+    );
+    assert_eq!(sandbox.names(&["houston", "ext:opus"]), ["radio.opus"]);
+    assert!(sandbox.ok(&["audio"]).contains("however long"));
+    let heard = sandbox.run(&["extract", "--times", recording]);
+    assert!(heard.status.success(), "{}", stderr(&heard));
+    let text = String::from_utf8_lossy(&heard.stdout);
+    assert!(
+        text.starts_with("[0:0") && text.contains("Houston"),
+        "{text}"
+    );
+    assert!(
+        stderr(&heard).contains("of speech in 0:12"),
+        "{}",
+        stderr(&heard)
+    );
+
+    // Off, it is not found; on again, it is, and nothing is listened to
+    // a second time.
+    sandbox.ok(&["audio", "off"]);
+    assert_eq!(sandbox.names(&["-c", "houston"]), nothing);
+    assert_eq!(sandbox.names(&["radio"]), ["radio.mp3", "radio.opus"]);
+    let summary = sandbox.ok(&["audio", "on"]);
+    assert!(!summary.contains("listened to 0:"), "{summary}");
+    assert_eq!(
+        sandbox.names(&["-c", "houston"]),
+        ["radio.mp3", "radio.opus"]
+    );
+}
+
+#[test]
 fn going_through_the_folders_is_left_to_be_asked_for() {
     let sandbox = Sandbox::new();
     sandbox.index();

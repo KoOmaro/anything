@@ -39,6 +39,15 @@ path = "tests/pageview.rs"
 name = "reading"
 path = "tests/reading.rs"
 
+[[test]]
+name = "hearing"
+path = "tests/hearing.rs"
+
+[features]
+# Listening to recordings with the speech engine that is built into the
+# program (see `src/speech`). Building it takes CMake and a C++ compiler.
+speech = ["dep:transcribe-cpp"]
+
 [dependencies]
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression"] }
 tantivy-fst = "0.5"
@@ -48,6 +57,13 @@ levenshtein_automata = "0.2.1"
 pdf_oxide = { version = "0.3.78", default-features = false, features = ["legacy-crypto", "rendering"] }
 # Pictures for text recognition. Pure Rust decoders only.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp", "gif", "webp"] }
+# Recordings as sound, for speech recognition. Pure Rust decoders only.
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "caf", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+# Opus, which voice messages are made of: a decoder for the above.
+symphonia-opus = "0.1.3"
+# The speech engine: transcribe.cpp, which is C++ and built with CMake.
+# Without Metal: on the processor everywhere.
+transcribe-cpp = { version = "0.6", default-features = false, optional = true }
 sha2 = "0.11"
 office_oxide = { version = "0.1.17", default-features = false }
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
