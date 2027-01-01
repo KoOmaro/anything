@@ -1301,6 +1301,222 @@ fn a_file_that_is_busy_for_a_moment_does_not_stop_indexing() {
 }
 
 // ---------------------------------------------------------------------------
+// Ending
+// ---------------------------------------------------------------------------
+
+/// An engine whose content index is in the middle of a merge, which does
+/// not move from where it is: as the merge of a large index does not, for
+/// minutes, in the eyes of somebody who has told the program to quit.
+fn in_the_middle_of_a_merge(env: &Env) -> Engine {
+    let engine = open(env, false);
+    engine.add_root(&root_of(env)).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    engine.content_faults().hold_merges(true);
+    // A segment for every change, until there are enough to be merged.
+    let before = all(&engine, "afterthought").len();
+    let mut notes = before;
+    while engine.content_faults().held() == 0 {
+        assert!(notes < before + 40, "no merge was begun");
+        notes += 1;
+        let note = env.docs.join(format!("notes/later{notes}.txt"));
+        std::fs::write(&note, format!("an afterthought, number {notes}")).unwrap();
+        engine.paths_changed(vec![note]);
+        wait_for("the note to be found", || {
+            all(&engine, "afterthought").len() == notes
+        });
+        assert!(engine.wait_idle(WAIT));
+    }
+    engine
+}
+
+/// Do `ending` on a thread of its own: `None` if it has not come back in
+/// half a minute.
+fn ended_in_time<T: Send + 'static>(
+    engine: &Arc<Engine>,
+    ending: impl FnOnce(&Engine) -> T + Send + 'static,
+) -> Option<T> {
+    let (done, ended) = std::sync::mpsc::channel();
+    let engine = engine.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(ending(&engine));
+    });
+    ended.recv_timeout(Duration::from_secs(30)).ok()
+}
+
+/// Issue #59: a program that was told to quit stood still for as long as
+/// its index took to be merged, which is the longer the larger the index.
+#[test]
+fn an_engine_that_is_told_to_stop_does_not_wait_for_its_index_to_be_merged() {
+    let env = env();
+    let engine = Arc::new(in_the_middle_of_a_merge(&env));
+    let notes = all(&engine, "afterthought").len();
+    let asked = Instant::now();
+    let saved = ended_in_time(&engine, |engine| {
+        engine.stop_within(Duration::from_secs(20))
+    });
+    let took = asked.elapsed();
+    engine.content_faults().hold_merges(false);
+    assert_eq!(saved, Some(true), "stopping waited for the merge");
+    assert!(took < Duration::from_secs(10), "stopping took {took:?}");
+    drop(engine);
+
+    // Nothing was lost by it, and nothing is read a second time.
+    let engine = open(&env, false);
+    assert!(!engine.is_read_only());
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(all(&engine, "afterthought").len(), notes);
+    assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
+    let status = engine.status();
+    assert_eq!(status.content_pending, 0);
+    assert_eq!(status.index_error, None);
+}
+
+/// Closing the engine the ordinary way saves everything and does not wait
+/// for merges either; only who asks for a merged index waits for one.
+#[test]
+fn only_an_engine_that_is_to_leave_a_merged_index_waits_for_the_merge() {
+    let env = env();
+    let engine = Arc::new(in_the_middle_of_a_merge(&env));
+    let closed = ended_in_time(&engine, |engine| engine.shutdown());
+    engine.content_faults().hold_merges(false);
+    assert!(closed.is_some(), "closing waited for the merge");
+    drop(engine);
+
+    let engine = Arc::new(in_the_middle_of_a_merge(&env));
+    let (done, ended) = std::sync::mpsc::channel();
+    let closing = engine.clone();
+    std::thread::spawn(move || {
+        closing.shutdown_merged();
+        let _ = done.send(());
+    });
+    // For as long as the merge does not move, this one does not end.
+    assert!(ended.recv_timeout(Duration::from_millis(500)).is_err());
+    engine.content_faults().hold_merges(false);
+    assert!(ended.recv_timeout(Duration::from_secs(60)).is_ok());
+    drop(engine);
+
+    let engine = open(&env, false);
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
+}
+
+/// An engine that is in the middle of writing down what it has read does
+/// not hear that it is to stop, and a commit can take seconds. Whoever
+/// told it to stop is not kept for longer than they said, and finds the
+/// index in order afterwards: as it was last saved, or as it is now.
+#[test]
+fn an_engine_that_is_busy_writing_does_not_keep_the_program_from_ending() {
+    let env = env();
+    let engine = open(&env, false);
+    engine.add_root(&root_of(&env)).unwrap();
+    assert!(engine.wait_idle(WAIT));
+
+    // Whatever is written to the content index from here on stands still.
+    engine.content_faults().hold_writes(true);
+    let note = env.docs.join("notes/last.txt");
+    std::fs::write(&note, "the last word before the end").unwrap();
+    engine.paths_changed(vec![note]);
+    wait_for("the engine to be in the middle of writing", || {
+        engine.content_faults().held() > 0
+    });
+
+    let asked = Instant::now();
+    let saved = engine.stop_within(Duration::from_millis(300));
+    let took = asked.elapsed();
+    assert!(
+        !saved,
+        "the engine cannot have saved what it could not write"
+    );
+    assert!(took >= Duration::from_millis(300), "gave up after {took:?}");
+    assert!(took < Duration::from_secs(10), "stopping took {took:?}");
+    // The program would end here. This one goes on, and lets the engine
+    // finish what it was at.
+    engine.content_faults().hold_writes(false);
+    drop(engine);
+
+    let mut again = None;
+    wait_for("the engine to let go of its index", || {
+        let engine = open(&env, false);
+        let free = !engine.is_read_only();
+        again = free.then_some(engine);
+        free
+    });
+    let engine = again.unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
+    // What was being written when it was told to stop is there: saved
+    // after all, or read again.
+    assert_eq!(all(&engine, "last word"), ["last.txt"]);
+    let status = engine.status();
+    assert_eq!(status.content_pending, 0);
+    assert_eq!(status.index_error, None);
+}
+
+/// Documents are read in processes of their own, and such a process can be
+/// at one page of a scan, or one piece of a recording, for minutes. Left
+/// to itself it would be at it long after the program was quit; and what
+/// it was reading is not to be taken for a document that cannot be read.
+#[cfg(unix)]
+#[test]
+fn the_processes_that_read_documents_end_with_the_engine() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = env();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.pdf");
+    std::fs::copy(fixture, env.docs.join("notes/report.pdf")).unwrap();
+
+    // A worker that writes down who it is, and then reads forever.
+    let who = env.home.join("worker.pid");
+    let text = env.home.join("worker.txt");
+    let worker = env.home.join("worker.sh");
+    std::fs::write(
+        &text,
+        format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 600\n", who.display()),
+    )
+    .unwrap();
+    // Made by another process: see `script` in `worker.rs`.
+    let copied = std::process::Command::new("cp")
+        .arg(&text)
+        .arg(&worker)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runs = |pid: &str| {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+
+    let engine = Engine::open(EngineOptions {
+        worker_exe: Some(worker),
+        ..options(&env, false)
+    })
+    .unwrap();
+    engine.add_root(&root_of(&env)).unwrap();
+    wait_for("the worker to be at the document", || who.exists());
+    let pid = std::fs::read_to_string(&who).unwrap().trim().to_string();
+    assert!(runs(&pid));
+
+    let asked = Instant::now();
+    assert!(engine.stop_within(Duration::from_secs(20)));
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(10), "stopping took {took:?}");
+    assert!(!runs(&pid), "the worker is still at it");
+    drop(engine);
+
+    // The document is read the next time, by a worker that can.
+    let engine = open(&env, false);
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(all(&engine, "zebrafish"), ["report.pdf"]);
+    let status = engine.status();
+    assert_eq!(status.content_pending, 0);
+    assert_eq!(status.content_failed, 0);
+}
+
+// ---------------------------------------------------------------------------
 // Going through the folders only when asked
 // ---------------------------------------------------------------------------
 

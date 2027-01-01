@@ -14,7 +14,7 @@
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,22 +27,52 @@ use tantivy::directory::{
 /// is far longer than a scanner looks at a small file.
 const WAITS_MS: [u64; 8] = [10, 20, 40, 80, 160, 320, 640, 640];
 
-/// Writes to refuse, for tests of what happens when the folder cannot be
-/// written to.
+/// What tests do to the folder: writes that are refused, for what happens
+/// when the folder cannot be written to, and writes that are held up, for
+/// what happens when the index is to be closed in the middle of them.
 #[derive(Clone, Debug, Default)]
-pub struct Faults(Arc<AtomicU32>);
+pub struct Faults(Arc<Faulty>);
+
+#[derive(Debug, Default)]
+struct Faulty {
+    /// Attempts to write that are still to be refused.
+    refuse: AtomicU32,
+    /// Files are not begun: all of them, or those of a merge.
+    hold_writes: AtomicBool,
+    hold_merges: AtomicBool,
+    /// How many files were held up so far.
+    held: AtomicU32,
+}
 
 impl Faults {
     /// Refuse the next `attempts` attempts to write.
     pub fn refuse(&self, attempts: u32) {
-        self.0.store(attempts, Ordering::SeqCst);
+        self.0.refuse.store(attempts, Ordering::SeqCst);
+    }
+
+    /// While `hold`: whoever begins a file of the index waits. A commit
+    /// that is under way stays under way.
+    pub fn hold_writes(&self, hold: bool) {
+        self.0.hold_writes.store(hold, Ordering::SeqCst);
+    }
+
+    /// While `hold`: a merge that begins a file waits, and so stays under
+    /// way; everything else is written as ever.
+    pub fn hold_merges(&self, hold: bool) {
+        self.0.hold_merges.store(hold, Ordering::SeqCst);
+    }
+
+    /// How many files have been held up since the folder was opened.
+    pub fn held(&self) -> u32 {
+        self.0.held.load(Ordering::SeqCst)
     }
 
     fn take(&self) -> bool {
-        let mut left = self.0.load(Ordering::SeqCst);
+        let mut left = self.0.refuse.load(Ordering::SeqCst);
         while left > 0 {
             match self
                 .0
+                .refuse
                 .compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
             {
                 Ok(_) => return true,
@@ -51,6 +81,30 @@ impl Faults {
         }
         false
     }
+
+    /// Wait here for as long as the file that is about to be begun is
+    /// held up.
+    fn wait(&self) {
+        let held = || {
+            self.0.hold_writes.load(Ordering::SeqCst)
+                || (self.0.hold_merges.load(Ordering::SeqCst) && on_merge_thread())
+        };
+        if !held() {
+            return;
+        }
+        self.0.held.fetch_add(1, Ordering::SeqCst);
+        while held() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Is it a merge that is writing? tantivy merges on threads of their own,
+/// which it names.
+fn on_merge_thread() -> bool {
+    std::thread::current()
+        .name()
+        .is_some_and(|name| name.starts_with("merge_thread"))
 }
 
 /// A directory that tries again when writing is refused.
@@ -122,6 +176,7 @@ impl Directory for PatientDirectory {
     }
 
     fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+        self.faults.wait();
         patiently(
             || match self.refused() {
                 Some(error) => Err(OpenWriteError::wrap_io_error(error, path.to_path_buf())),

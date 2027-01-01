@@ -46,6 +46,27 @@
 - For programs that are built on `anything-core`: `Snippet::seconds`,
   `Preview::times`, `Engine::hear_again`, `speech::models` (the models on
   offer and on the computer) and `speech::engine_problem`.
+- **Quit means gone** ([#59](https://github.com/prash-p/anything/issues/59)).
+  Told to quit while it was indexing, or shortly after, Anything stood
+  still for a while, with its icon not answering and the disk and the
+  processor busy, before it went: it first put its whole index in order,
+  which takes the longer the larger the index is. Now it is gone within
+  two seconds at most, and at once when it had nothing to do.
+  - What was read is saved before it goes. Only what was read in the very
+    last seconds, if the program was in the middle of writing that down,
+    is read again at the next start. Putting the index in order is left
+    for the next start as well, where it happens in the background.
+  - The processes that read documents for it end with it. One that was in
+    the middle of a long scan or recording used to go on by itself after
+    the program was gone.
+  - The same for the command line: `anything-cli index` that is
+    interrupted with Ctrl-C ends within seconds. (One that runs to its
+    end still leaves the index in order, as before.)
+  - The log says how long ending took, and what took the time.
+  - For programs that are built on `anything-core`: `Engine::shutdown`
+    saves everything and no longer waits for the content index to be
+    merged; `Engine::shutdown_merged` does what it did; and
+    `Engine::stop_within` is for a program that has been told to quit.
 
 ## 0.14.0
 

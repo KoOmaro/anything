@@ -513,6 +513,47 @@ Row ids tie the two stores together, so the order of writes matters:
 Killing the program at any point therefore loses at most the work since the
 last commit, never the index.
 
+### Ending
+
+That the program can be killed at any point is also what lets it end when
+it is told to, and not when it is ready to. There are three ways to close
+an engine:
+
+- `Engine::stop_within(limit)` is for a program that has been told to
+  quit. It sets a flag that the coordinator looks at before every round
+  (nothing more is begun, and what the lanes answer from then on is
+  ignored), ends the worker processes where they are, and waits for the
+  coordinator for no longer than `limit`. The coordinator saves the table,
+  commits what was read, and lets go of the index writer without waiting
+  for merges. If it does not get that far in time, which happens when the
+  request finds it in the middle of a commit (tantivy first indexes
+  everything that was handed to it, and that can take seconds), the
+  caller is told so and ends all the same: the coordinator is cut off
+  where a crash would cut it off, and what was read since the last commit
+  is read again. The window gives it two seconds (`QUIT_GRACE`), the
+  command line five when it is interrupted.
+- `Engine::shutdown()` saves everything, however long that takes, and
+  does not wait for merges either.
+- `Engine::shutdown_merged()` waits for the merges as well, which can take
+  minutes for a large index. Only `anything-cli` does this, at the end of
+  a command that ran to its end: whoever searches that index afterwards
+  may never write to it.
+
+Merges are what used to make quitting slow (issue #59): tantivy merges
+segments in the background after every commit, a merge of large segments
+takes as long as the index is large, and closing the writer properly means
+waiting for all of them. A merge that is given up leaves files that belong
+to no segment, and segments that still want merging. tantivy removes the
+one and starts the other whenever something is committed, and only then,
+so an engine commits once when it starts (`ContentIndex::resume_write`),
+before it has anything to commit.
+
+The worker processes of an engine are a group (`worker::Workers`) so that
+they can be ended together from any thread. Left to itself a worker ends
+when it has finished its document and finds its input closed, which for a
+page of a scan or a piece of a recording can be minutes after the program
+that wanted it is gone.
+
 ### One writer
 
 A lock file makes sure only one process updates an index. Any further
@@ -1480,6 +1521,17 @@ takes notes.
   validate the description for software catalogues. CI runs it on an
   image of the debug build, and the release workflow on the image it is
   about to publish.
+
+- Quitting is tried on files that take a while to index:
+  `scripts/quit/quit-test.sh` makes several hundred megabytes of text
+  (`make_files.py`), starts the application on them, tells it to quit in
+  the middle, and looks at how long it takes to be gone, whether anything
+  of it is left running, and whether the index is there and is taken up
+  again; then once more right after a start, and once more after that. It
+  runs on a Mac and on Linux, in CI on both. What it cannot tell, because
+  no index in a test is large enough to make the program wait for minutes,
+  the tests of the engine tell with a merge that is held where it is
+  (`indexdir::Faults::hold_merges`) and with writes that are.
 
 - On a Mac nothing is tried by hand: nobody who works on Anything has one.
   The whole suite runs in CI on both kinds of Mac (Apple's processors and

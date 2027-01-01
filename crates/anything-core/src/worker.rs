@@ -27,13 +27,16 @@
 //! A program that cannot be started a second time, as an app for Android
 //! cannot, brings a small one along that does nothing but [`run`].
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError};
+use parking_lot::Mutex;
 
 use crate::extract::{extract_document, panic_message, ExtractError, ExtractOptions, Extracted};
 use crate::filetypes::ContentKind;
@@ -521,15 +524,99 @@ fn read_response(input: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     Ok((header[0], body))
 }
 
+/// The worker processes that belong together, so that they can be ended
+/// together: those of one engine, which ends them when it is closed in a
+/// hurry. A worker that is left to itself ends when it has finished the
+/// document it is at, and a page of a scan or a piece of a recording can
+/// take it minutes: long after the program that wanted it is gone.
+///
+/// Cheap to clone; the clones are the same group.
+#[derive(Clone, Default)]
+pub struct Workers(Arc<Mutex<Group>>);
+
+#[derive(Default)]
+struct Group {
+    /// No worker is started any more.
+    ended: bool,
+    /// The processes that run, by a number of their own.
+    running: HashMap<u64, Arc<Mutex<Child>>>,
+    started: u64,
+}
+
+impl Workers {
+    pub fn new() -> Workers {
+        Workers::default()
+    }
+
+    /// End every worker of the group now, in the middle of whatever it
+    /// does, and start no more. Whoever waits for an answer from one is
+    /// told that it has none.
+    pub fn end(&self) {
+        let running: Vec<Arc<Mutex<Child>>> = {
+            let mut group = self.0.lock();
+            group.ended = true;
+            group.running.drain().map(|(_, child)| child).collect()
+        };
+        for child in running {
+            let mut child = child.lock();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// How many workers of the group run.
+    pub fn running(&self) -> usize {
+        self.0.lock().running.len()
+    }
+
+    /// A worker that was started joins the group, or is ended on the spot
+    /// if the group has ended.
+    fn admit(&self, mut child: Child) -> io::Result<(Arc<Mutex<Child>>, Membership)> {
+        let mut group = self.0.lock();
+        if group.ended {
+            drop(group);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("no worker is started any more"));
+        }
+        group.started += 1;
+        let number = group.started;
+        let child = Arc::new(Mutex::new(child));
+        group.running.insert(number, child.clone());
+        Ok((
+            child,
+            Membership {
+                group: self.clone(),
+                number,
+            },
+        ))
+    }
+}
+
+/// A worker's place in its group, which it leaves when this is dropped.
+struct Membership {
+    group: Workers,
+    number: u64,
+}
+
+impl Drop for Membership {
+    fn drop(&mut self) {
+        self.group.0.lock().running.remove(&self.number);
+    }
+}
+
 struct Running {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
     responses: Receiver<io::Result<(u8, Vec<u8>)>>,
     served: usize,
+    /// Dropped with the rest: a worker that is given up is no longer one
+    /// of its group.
+    _membership: Option<Membership>,
 }
 
 impl Running {
-    fn spawn(exe: &Path) -> io::Result<Running> {
+    fn spawn(exe: &Path, workers: Option<&Workers>) -> io::Result<Running> {
         let mut command = Command::new(exe);
         command
             .arg(WORKER_ARG)
@@ -546,6 +633,13 @@ impl Running {
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
+        let (child, membership) = match workers {
+            Some(workers) => {
+                let (child, membership) = workers.admit(child)?;
+                (child, Some(membership))
+            }
+            None => (Arc::new(Mutex::new(child)), None),
+        };
         let (tx, responses) = bounded(1);
         std::thread::Builder::new()
             .name("worker-reader".into())
@@ -564,23 +658,26 @@ impl Running {
             stdin,
             responses,
             served: 0,
+            _membership: membership,
         })
     }
 
-    fn kill(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    fn kill(self) {
+        let mut child = self.child.lock();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// The worker has gone without an answer: was it killed from outside?
     /// A system that is short of memory does that, or one that thinks a
     /// program in the background has had its share, and it says nothing
     /// about the document. (A parser that breaks ends another way.)
-    fn was_killed(mut self) -> bool {
+    fn was_killed(self) -> bool {
         // It has closed its end of the pipe, so it is as good as gone.
         let gone_by = Instant::now() + Duration::from_millis(500);
         while Instant::now() < gone_by {
-            match self.child.try_wait() {
+            let gone = self.child.lock().try_wait();
+            match gone {
                 #[cfg(unix)]
                 Ok(Some(status)) => {
                     use std::os::unix::process::ExitStatusExt;
@@ -599,14 +696,19 @@ impl Running {
     /// Let the worker finish by closing its input.
     fn retire(self) {
         let Running {
-            mut child, stdin, ..
+            child,
+            stdin,
+            _membership,
+            ..
         } = self;
         drop(stdin);
+        // It has nothing in hand, and is nobody's to end any more.
+        drop(_membership);
         // Reap in the background; the worker exits as soon as it sees EOF.
         let _ = std::thread::Builder::new()
             .name("worker-reaper".into())
             .spawn(move || {
-                let _ = child.wait();
+                let _ = child.lock().wait();
             });
     }
 }
@@ -629,11 +731,27 @@ impl From<ExtractError> for Failure {
 pub struct WorkerClient {
     exe: PathBuf,
     running: Option<Running>,
+    /// The group its worker processes belong to, if they belong to one.
+    workers: Option<Workers>,
 }
 
 impl WorkerClient {
     pub fn new(exe: PathBuf) -> WorkerClient {
-        WorkerClient { exe, running: None }
+        WorkerClient {
+            exe,
+            running: None,
+            workers: None,
+        }
+    }
+
+    /// A client whose worker processes are of `workers`: they end when the
+    /// group is ended (see [`Workers::end`]), and none is started after.
+    pub fn among(exe: PathBuf, workers: Workers) -> WorkerClient {
+        WorkerClient {
+            exe,
+            running: None,
+            workers: Some(workers),
+        }
     }
 
     pub fn extract(
@@ -780,7 +898,9 @@ impl WorkerClient {
             attempts += 1;
             let mut running = match self.running.take() {
                 Some(running) => running,
-                None => Running::spawn(&self.exe).map_err(ExtractError::Io)?,
+                None => {
+                    Running::spawn(&self.exe, self.workers.as_ref()).map_err(ExtractError::Io)?
+                }
             };
             match running
                 .stdin
@@ -857,6 +977,14 @@ impl Extractor {
     pub fn new(worker_exe: Option<PathBuf>) -> Extractor {
         Extractor {
             worker: worker_exe.map(WorkerClient::new),
+        }
+    }
+
+    /// Like [`Self::new`], with worker processes that are of `workers`
+    /// (see [`WorkerClient::among`]).
+    pub fn among(worker_exe: Option<PathBuf>, workers: &Workers) -> Extractor {
+        Extractor {
+            worker: worker_exe.map(|exe| WorkerClient::among(exe, workers.clone())),
         }
     }
 
@@ -1246,6 +1374,43 @@ mod tests {
         // One that broke over the document is not asked again.
         assert!(matches!(read("kill -SEGV $$"), Err(ExtractError::Crashed)));
         assert!(matches!(read("exit 1"), Err(ExtractError::Crashed)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_workers_of_a_group_end_when_the_group_is_ended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workers = Workers::new();
+        // The first worker reads forever; one that was started after it
+        // would answer.
+        let mut client = WorkerClient::among(script(tmp.path(), "exec sleep 600"), workers.clone());
+        let read = |client: &mut WorkerClient| {
+            client.extract(
+                Path::new("x.pdf"),
+                ContentKind::Pdf,
+                &ExtractOptions::default(),
+                Duration::from_secs(600),
+            )
+        };
+        let asking = std::thread::spawn(move || {
+            let answer = read(&mut client);
+            (answer, client)
+        });
+        let started = Instant::now();
+        while workers.running() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(30), "no worker");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let asked = Instant::now();
+        workers.end();
+        let (answer, mut client) = asking.join().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(30));
+        assert!(answer.is_err());
+        assert_eq!(workers.running(), 0);
+        // And none is started in its place, then or later.
+        assert!(matches!(read(&mut client), Err(ExtractError::Io(_))));
+        assert_eq!(workers.running(), 0);
     }
 
     #[test]

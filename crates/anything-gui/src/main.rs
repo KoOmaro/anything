@@ -40,6 +40,12 @@ use desktop::{Activation, Command, Desktop};
 
 const RENDERER_VAR: &str = "ANYTHING_RENDERER";
 
+/// How long the program waits for its index to be saved when it is told to
+/// quit. An index that is idle is closed in no time at all; one that is in
+/// the middle of writing down what it has read can take seconds over it,
+/// and is then left where the last save put it (see `Engine::stop_within`).
+const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 const USAGE: &str = "\
 Anything — find files by name and by content, instantly.
 
@@ -386,8 +392,21 @@ fn main() -> ExitCode {
             // What has arrived of a speech model is kept, to go on from.
             models.cancel();
             ipc::cleanup(&endpoint);
-            engine.shutdown();
-            log::info!("Anything ends, {:.1?} after its window", asked.elapsed());
+            // Whoever quits a program wants it gone, and not to look at an
+            // icon that does not answer while a large index is put in
+            // order: what was read is saved if that is soon done, and the
+            // rest is taken up at the next start.
+            let saved = engine.stop_within(QUIT_GRACE);
+            log::info!(
+                "Anything ends, {:.1?} after its window{}",
+                asked.elapsed(),
+                if saved {
+                    ""
+                } else {
+                    ", in the middle of saving what it had read last"
+                }
+            );
+            log::logger().flush();
         }
     });
     desktop.start();
