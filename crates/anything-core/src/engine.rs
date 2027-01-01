@@ -4814,6 +4814,7 @@ impl Coordinator {
     }
 
     fn shutdown(&mut self) {
+        let asked = Instant::now();
         if let Some(scan) = self.scan.take() {
             scan.cancel.store(true, Ordering::Relaxed);
         }
@@ -4823,15 +4824,26 @@ impl Coordinator {
         self.stop_readers();
         self.stop_listeners();
         self.stop_fetchers(true);
+        let stopped = asked.elapsed();
         if !self.content_broken && (!self.marks.is_empty() || self.deletes_pending) {
             self.commit();
         }
         if self.table_dirty || self.checked_dirty || self.saved_next_id.is_none() {
             self.save_table();
         }
+        let saved = asked.elapsed();
         if let Err(e) = self.shared.content.end_write() {
             log::warn!("closing the content index: {e}");
         }
+        // Said with the times, for whoever wonders where an ending that
+        // took long spent them.
+        log::info!(
+            "the index is closed: {:.1?} to stop reading, {:.1?} to save what was read, \
+             {:.1?} to close the content index",
+            stopped,
+            saved - stopped,
+            asked.elapsed() - saved
+        );
         self.shared.activity.stopped();
     }
 }

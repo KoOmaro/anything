@@ -381,11 +381,13 @@ fn main() -> ExitCode {
         let (updater, endpoint, engine) = (updater.clone(), endpoint.clone(), engine.clone());
         let models = models.clone();
         move || {
+            let asked = std::time::Instant::now();
             updater.stop();
             // What has arrived of a speech model is kept, to go on from.
             models.cancel();
             ipc::cleanup(&endpoint);
             engine.shutdown();
+            log::info!("Anything ends, {:.1?} after its window", asked.elapsed());
         }
     });
     desktop.start();
