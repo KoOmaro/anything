@@ -211,6 +211,7 @@ impl Env {
                 live: false,
                 check_now: false,
                 recognition: recognition.clone(),
+                transcription: anything_core::engine::Transcription::Off,
                 file_tables: FileTables::Off,
                 online_files: OnlineFiles::With(self.cloud.clone()),
             })

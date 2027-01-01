@@ -1,5 +1,37 @@
 # What changed
 
+## Unreleased
+
+- **What is said in recordings can be searched**
+  ([#55](https://github.com/prash-p/anything/issues/55)). Voice memos,
+  recorded meetings, podcasts: a speech model on the computer listens to
+  each once and writes down what it hears, and the recording is then found
+  by those words. It is off until asked for, and for now asked for on the
+  command line: `anything-cli audio on --model <file>`, with a model in
+  the format of [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)
+  (Whisper, Parakeet and others), which is not part of the download. Once
+  it is on, the window listens as well, without showing it yet.
+  - `mp3`, `m4a`, `aac`, `wav`, `flac`, `ogg`, `opus`, `aiff`, `caf` and
+    `mka` are listened to. Music, noise and silence are told from speech
+    beforehand and passed over.
+  - Indexing and searching are as fast as they were. Recordings are
+    listened to one at a time, at low priority, and only while there is
+    nothing to scan or read; the listener stands back within half a minute
+    of sound when there is.
+  - What was heard is kept next to the index: nothing is listened to
+    twice, and a long recording that was interrupted carries on where it
+    stopped.
+  - `anything-cli extract --times memo.m4a` prints what is said in one
+    recording, with times; `anything-cli index --no-audio` leaves
+    listening for later.
+  - Building Anything now takes CMake and a C++ compiler, for the speech
+    engine. `cargo build --no-default-features` builds without it.
+  - For programs that are built on `anything-core`: the engine has a
+    fourth lane (`EngineOptions::transcription`, `Status::speech`), a
+    program can bring its own transcriber (`speech::HostTranscriber`), and
+    the speech engine is behind the feature `speech`, which is off unless
+    asked for.
+
 ## 0.13.2
 
 - **A right click in a field for text offers Paste**

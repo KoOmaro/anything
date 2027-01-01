@@ -8,6 +8,12 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = ["speech"]
+# The speech engine that listens to recordings. Building it takes CMake
+# and a C++ compiler; `--no-default-features` builds without.
+speech = ["anything-core/speech"]
+
 [dependencies]
 anything-core = { path = "../anything-core" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

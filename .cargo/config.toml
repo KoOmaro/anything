@@ -5,3 +5,21 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# The speech engine (transcribe.cpp) tunes itself to the processor it is
+# built on unless told otherwise, and the program then stops on an older
+# one. It is built for what processors have had since 2013 instead, which
+# is also what `speech::builtin::usable` asks for before the engine is
+# used. On processors that are not x86 only the first setting means
+# anything: there the engine is built for what every such processor has.
+#
+# The last setting is for Windows, and means nothing elsewhere: the engine
+# has to be built with the C runtime that the programs are linked with,
+# which is the static one (see above), where CMake would take the other.
+#
+# A variable of the same name in the environment comes first. Windows on
+# ARM needs that: Microsoft's compiler can only build the engine for the
+# machine it runs on
+# (`TRANSCRIBE_CMAKE_ARGS=-DGGML_NATIVE=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`).
+[env]
+TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"

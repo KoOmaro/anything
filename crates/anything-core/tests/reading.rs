@@ -85,6 +85,7 @@ fn open(env: &Env, recognition: Recognition) -> Engine {
         live: false,
         check_now: false,
         recognition,
+        transcription: anything_core::engine::Transcription::Off,
         file_tables: FileTables::Off,
         online_files: anything_core::engine::OnlineFiles::System,
     })

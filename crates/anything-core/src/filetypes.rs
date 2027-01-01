@@ -36,6 +36,9 @@ pub enum ContentKind {
     /// A picture. It has no text of its own: what is written in it is read
     /// by text recognition (see [`crate::ocr`]).
     Image = 13,
+    /// A recording. It has no text of its own either: what is said in it
+    /// is written down by speech recognition (see [`crate::speech`]).
+    Audio = 14,
 }
 
 impl ContentKind {
@@ -54,6 +57,7 @@ impl ContentKind {
             11 => ContentKind::Epub,
             12 => ContentKind::Rtf,
             13 => ContentKind::Image,
+            14 => ContentKind::Audio,
             _ => return None,
         })
     }
@@ -80,6 +84,7 @@ impl ContentKind {
             ContentKind::Epub => "epub",
             ContentKind::Rtf => "rtf",
             ContentKind::Image => "image",
+            ContentKind::Audio => "audio",
         }
     }
 }
@@ -511,7 +516,7 @@ const IMAGE_EXTS: &[&str] = &[
 
 const AUDIO_EXTS: &[&str] = &[
     "mp3", "wav", "flac", "aac", "m4a", "ogg", "oga", "opus", "wma", "aiff", "aif", "ape", "alac",
-    "mid", "midi", "amr", "mka", "ac3", "dts", "wv", "m4b", "ra", "au",
+    "mid", "midi", "amr", "mka", "ac3", "dts", "wv", "m4b", "ra", "au", "caf",
 ];
 
 const VIDEO_EXTS: &[&str] = &[
@@ -563,6 +568,23 @@ pub fn is_ocr_image_name(name: &str) -> bool {
         ext.len() <= 16 && {
             let mut buf = [0u8; 16];
             OCR_IMAGE_EXTS.contains(&lower_ascii(ext, &mut buf))
+        }
+    })
+}
+
+/// Sound formats that can be listened to for what is said in them
+/// (lower-case extensions). Fewer than there are sound formats: Windows
+/// Media, AMR and the others are found by name, as before.
+pub const SPEECH_EXTS: &[&str] = &[
+    "mp3", "wav", "flac", "m4a", "m4b", "aac", "ogg", "oga", "opus", "aiff", "aif", "caf", "mka",
+];
+
+/// Is `name` a recording that speech recognition can listen to?
+pub fn is_speech_name(name: &str) -> bool {
+    extension_of(name).is_some_and(|ext| {
+        ext.len() <= 16 && {
+            let mut buf = [0u8; 16];
+            SPEECH_EXTS.contains(&lower_ascii(ext, &mut buf))
         }
     })
 }
@@ -686,6 +708,16 @@ mod tests {
         assert!(!is_ocr_image_name("drawing.svg"));
         assert!(!is_ocr_image_name("clip.heic"));
         assert!(!is_ocr_image_name("png"));
+        assert!(is_speech_name("Memo 12.M4A"));
+        assert!(is_speech_name("voice.opus"));
+        assert!(!is_speech_name("old.wma"));
+        assert!(!is_speech_name("film.mp4"));
+        assert!(!is_speech_name("mp3"));
+        assert_eq!(content_kind_for_name("memo.m4a"), None);
+        assert_eq!(
+            ContentKind::from_u8(ContentKind::Audio as u8),
+            Some(ContentKind::Audio)
+        );
         assert_eq!(
             ContentKind::from_u8(ContentKind::Image as u8),
             Some(ContentKind::Image)

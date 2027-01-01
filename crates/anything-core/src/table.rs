@@ -86,6 +86,14 @@ pub struct ContentCounts {
     pub unread: usize,
     /// Pictures without any text in them: nothing wrong with those.
     pub wordless: usize,
+    /// Recordings waiting to be listened to.
+    pub unheard: usize,
+    /// Recordings in which nobody says anything: nothing wrong with those
+    /// either.
+    pub speechless: usize,
+    /// Recordings whose contents are kept online: they are not fetched,
+    /// and are in none of the other counts but `online`.
+    pub online_recordings: usize,
     /// Files whose contents are kept online and have not been read as
     /// text: they are in none of the counts above.
     pub online_unread: usize,
@@ -478,18 +486,22 @@ impl FileTable {
             .collect()
     }
 
-    /// Entries whose text is waiting to be extracted. Pictures are not
-    /// among them: see [`Self::awaiting_recognition`]. Neither are files
-    /// whose contents are kept online: see [`Self::awaiting_fetch`].
+    /// Entries whose text is waiting to be extracted. Pictures and
+    /// recordings are not among them: see [`Self::awaiting_recognition`]
+    /// and [`Self::awaiting_hearing`]. Neither are files whose contents
+    /// are kept online: see [`Self::awaiting_fetch`].
     pub fn pending_content(&self) -> Vec<u32> {
         let want = (ContentState::Pending as u8) << CONTENT_SHIFT;
         let picture = ContentKind::Image as u8;
+        let recording = ContentKind::Audio as u8;
         self.flags
             .iter()
             .zip(&self.kinds)
             .enumerate()
             .filter(|(_, (f, kind))| {
-                **f & (CONTENT_MASK | FLAG_DELETED | FLAG_ONLINE) == want && **kind != picture
+                **f & (CONTENT_MASK | FLAG_DELETED | FLAG_ONLINE) == want
+                    && **kind != picture
+                    && **kind != recording
             })
             .map(|(i, _)| i as u32)
             .collect()
@@ -514,14 +526,32 @@ impl FileTable {
             .collect()
     }
 
+    /// Recordings that have yet to be listened to: new ones, and those
+    /// that changed. Only those whose contents are on this computer.
+    pub fn awaiting_hearing(&self) -> Vec<u32> {
+        let pending = (ContentState::Pending as u8) << CONTENT_SHIFT;
+        let recording = ContentKind::Audio as u8;
+        self.flags
+            .iter()
+            .zip(&self.kinds)
+            .enumerate()
+            .filter(|(_, (f, kind))| {
+                **f & (CONTENT_MASK | FLAG_DELETED | FLAG_ONLINE) == pending && **kind == recording
+            })
+            .map(|(i, _)| i as u32)
+            .collect()
+    }
+
     /// Entries whose contents are kept online and have yet to be read:
     /// they have to be fetched for it. With `scans`, those that text
     /// recognition has to read are among them — scans, of which the text
-    /// they have of their own is read already, and pictures.
+    /// they have of their own is read already, and pictures. Recordings
+    /// never are: they are not fetched to be listened to.
     pub fn awaiting_fetch(&self, scans: bool) -> Vec<u32> {
         let pending = FLAG_ONLINE | (ContentState::Pending as u8) << CONTENT_SHIFT;
         let scanned = FLAG_ONLINE | (ContentState::Scanned as u8) << CONTENT_SHIFT;
         let picture = ContentKind::Image as u8;
+        let recording = ContentKind::Audio as u8;
         self.flags
             .iter()
             .zip(&self.kinds)
@@ -529,7 +559,7 @@ impl FileTable {
             .filter(|(_, (f, kind))| {
                 let state = **f & (CONTENT_MASK | FLAG_DELETED | FLAG_ONLINE);
                 if state == pending {
-                    scans || **kind != picture
+                    **kind != recording && (scans || **kind != picture)
                 } else {
                     scans && state == scanned
                 }
@@ -542,20 +572,25 @@ impl FileTable {
     pub fn content_counts(&self) -> ContentCounts {
         let mut counts = ContentCounts::default();
         let picture = ContentKind::Image as u8;
+        let recording = ContentKind::Audio as u8;
         for (f, kind) in self.flags.iter().zip(&self.kinds) {
             if f & FLAG_DELETED != 0 {
                 continue;
             }
             let is_picture = *kind == picture;
+            let is_recording = *kind == recording;
             let online = f & FLAG_ONLINE != 0;
             counts.online += usize::from(online);
             match ContentState::from_bits(f >> CONTENT_SHIFT) {
+                ContentState::Pending if online && is_recording => counts.online_recordings += 1,
                 ContentState::Pending if online && !is_picture => counts.online_unread += 1,
                 ContentState::Pending | ContentState::Scanned if online => counts.online_scans += 1,
                 ContentState::Pending if is_picture => counts.unread += 1,
+                ContentState::Pending if is_recording => counts.unheard += 1,
                 ContentState::Pending => counts.pending += 1,
                 ContentState::Indexed => counts.indexed += 1,
                 ContentState::Failed if is_picture => counts.wordless += 1,
+                ContentState::Failed if is_recording => counts.speechless += 1,
                 ContentState::Failed => counts.failed += 1,
                 ContentState::Scanned => counts.unread += 1,
                 ContentState::None => {}
@@ -1945,6 +1980,72 @@ mod tests {
     }
 
     #[test]
+    fn recordings_wait_to_be_listened_to() {
+        let mut t = FileTable::new();
+        let root = t.ensure_root(&sep("/data"));
+        let notes = put(&mut t, root, "notes.txt", of_kind(ContentKind::Text, 10, 1)).index;
+        let memo = put(&mut t, root, "memo.m4a", of_kind(ContentKind::Audio, 10, 1)).index;
+        let song = put(&mut t, root, "song.mp3", of_kind(ContentKind::Audio, 10, 1)).index;
+        let talk = put(&mut t, root, "talk.ogg", of_kind(ContentKind::Audio, 10, 1)).index;
+        put(&mut t, root, "away.wav", online(ContentKind::Audio, 10, 1));
+        // Sound that is not listened to has no kind, and is no work.
+        put(&mut t, root, "old.wma", file(10, 1));
+
+        // The lanes that read see none of them, and nothing is fetched to
+        // be listened to.
+        assert_eq!(t.pending_content(), [notes]);
+        assert!(t.awaiting_recognition().is_empty());
+        assert!(t.awaiting_fetch(true).is_empty());
+        assert_eq!(t.awaiting_hearing(), [memo, song, talk]);
+        assert_eq!(
+            t.content_counts(),
+            ContentCounts {
+                pending: 1,
+                unheard: 3,
+                online_recordings: 1,
+                online: 1,
+                ..Default::default()
+            }
+        );
+
+        // One in which somebody speaks, one in which nobody does (which
+        // is nothing wrong with it), one that cannot be decoded.
+        t.set_content_state(memo, ContentState::Indexed);
+        t.set_content_state(song, ContentState::Failed);
+        assert_eq!(t.awaiting_hearing(), [talk]);
+        let counts = ContentCounts {
+            pending: 1,
+            indexed: 1,
+            unheard: 1,
+            speechless: 1,
+            online_recordings: 1,
+            online: 1,
+            ..Default::default()
+        };
+        assert_eq!(t.content_counts(), counts);
+
+        // The kind fits into the file as it is.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("table.bin");
+        t.save(&path).unwrap();
+        let mut t = FileTable::load(&path).unwrap();
+        assert_eq!(t.kind(memo), Some(ContentKind::Audio));
+        assert_eq!(t.content_counts(), counts);
+        assert_eq!(t.awaiting_hearing(), [talk]);
+
+        // A recording that changed is listened to again, and one that is
+        // not to be listened to any more gives up its document.
+        put(&mut t, root, "memo.m4a", of_kind(ContentKind::Audio, 11, 2));
+        assert_eq!(t.awaiting_hearing(), [memo, talk]);
+        t.set_content_state(memo, ContentState::Indexed);
+        let mut dropped = Vec::new();
+        t.upsert(root, "memo.m4a", file(11, 2), &mut dropped);
+        assert_eq!(dropped, [t.id(memo)]);
+        assert_eq!(t.content_state(memo), ContentState::None);
+        assert_eq!(t.awaiting_hearing(), [talk]);
+    }
+
+    #[test]
     fn scans_and_pictures_wait_for_recognition() {
         let mut t = FileTable::new();
         let root = t.ensure_root(&sep("/data"));
@@ -1985,9 +2086,7 @@ mod tests {
             failed: 1,
             unread: 2,
             wordless: 1,
-            online_unread: 0,
-            online_scans: 0,
-            online: 0,
+            ..Default::default()
         };
         assert_eq!(t.content_counts(), counts);
 

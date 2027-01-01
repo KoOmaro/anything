@@ -79,8 +79,14 @@ impl Samples {
     }
 
     fn key(&self, reader: &str) -> Key {
+        Key(self.name(RECIPE, reader))
+    }
+
+    /// A name for these contents as `reader` makes something of them by
+    /// `recipe`.
+    fn name(&self, recipe: &str, reader: &str) -> String {
         let mut hash = Sha256::new();
-        hash.update(RECIPE.as_bytes());
+        hash.update(recipe.as_bytes());
         hash.update([0]);
         hash.update(reader.as_bytes());
         hash.update([0]);
@@ -92,8 +98,16 @@ impl Samples {
             use std::fmt::Write;
             let _ = write!(name, "{byte:02x}");
         }
-        Key(name)
+        name
     }
+}
+
+/// A name for the contents of the file at `path` as `reader` makes
+/// something of them by `recipe`: the same for a copy of the file, another
+/// when any of the three changes. For what else is remembered by contents
+/// (see [`crate::speech::cache`]).
+pub(crate) fn content_name(path: &Path, recipe: &str, reader: &str) -> io::Result<String> {
+    Ok(Samples::of(path)?.name(recipe, reader))
 }
 
 /// The pages of one document that have been read so far.

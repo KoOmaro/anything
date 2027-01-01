@@ -14,7 +14,8 @@ use parking_lot::{Condvar, Mutex};
 use crate::cloud::CloudFiles;
 use crate::config::{Config, Excluder};
 use crate::filetypes::{
-    category_for_ext, content_kind_for_name, extension_of, is_ocr_image_name, Category, ContentKind,
+    category_for_ext, content_kind_for_name, extension_of, is_ocr_image_name, is_speech_name,
+    Category, ContentKind,
 };
 use crate::table::{join_path, Meta};
 
@@ -25,6 +26,10 @@ const UNKNOWN_TEXT_MAX_BYTES: u64 = 8 << 20;
 /// Pictures smaller than this are icons and decorations: nothing to read.
 const PICTURE_MIN_BYTES: u64 = 2048;
 
+/// Sound files smaller than this hold a click or a beep: nobody says
+/// anything in that time.
+const RECORDING_MIN_BYTES: u64 = 8 << 10;
+
 /// Per-entry indexing policy derived from the configuration.
 #[derive(Clone, Debug)]
 pub struct WalkOptions {
@@ -33,6 +38,8 @@ pub struct WalkOptions {
     pub index_unknown_as_text: bool,
     /// Pictures are read by text recognition.
     pub read_pictures: bool,
+    /// Recordings are listened to by speech recognition.
+    pub hear_recordings: bool,
     pub max_file_size: u64,
     /// Says which files are kept online (see [`crate::cloud`]).
     pub cloud: Arc<dyn CloudFiles>,
@@ -51,6 +58,7 @@ impl WalkOptions {
             index_contents: config.index_contents,
             index_unknown_as_text: config.index_unknown_as_text,
             read_pictures: config.reads_pictures(),
+            hear_recordings: config.hears_recordings(),
             max_file_size: config.max_file_size_mb.saturating_mul(1 << 20),
         }
     }
@@ -133,6 +141,11 @@ pub fn content_kind(name: &str, size: u64, options: &WalkOptions) -> Option<Cont
         None if is_ocr_image_name(name) => (options.read_pictures
             && (PICTURE_MIN_BYTES..=options.max_file_size).contains(&size))
         .then_some(ContentKind::Image),
+        // However large: a recording is not read into memory, and how
+        // much of it is listened to has a limit of its own.
+        None if is_speech_name(name) => {
+            (options.hear_recordings && size >= RECORDING_MIN_BYTES).then_some(ContentKind::Audio)
+        }
         None => {
             if !options.index_unknown_as_text || size > UNKNOWN_TEXT_MAX_BYTES {
                 return None;
@@ -440,6 +453,7 @@ mod tests {
             index_contents: true,
             index_unknown_as_text: true,
             read_pictures: false,
+            hear_recordings: false,
             max_file_size: 1 << 20,
         }
     }
@@ -628,6 +642,34 @@ mod tests {
             ..on
         };
         assert_eq!(content_kind("scan.png", 50_000, &names_only), None);
+    }
+
+    #[test]
+    fn recordings_are_heard_only_on_request() {
+        let off = options();
+        let on = WalkOptions {
+            hear_recordings: true,
+            ..options()
+        };
+        assert_eq!(content_kind("memo.m4a", 500_000, &off), None);
+        assert_eq!(
+            content_kind("memo.m4a", 500_000, &on),
+            Some(ContentKind::Audio)
+        );
+        // However large it is: the limit is for what is read whole.
+        assert_eq!(
+            content_kind("Lecture.MP3", 900 << 20, &on),
+            Some(ContentKind::Audio)
+        );
+        // A beep says nothing, and what cannot be decoded is not tried.
+        assert_eq!(content_kind("beep.wav", 4_000, &on), None);
+        assert_eq!(content_kind("old.wma", 500_000, &on), None);
+        assert_eq!(content_kind("film.mp4", 500_000, &on), None);
+        let names_only = WalkOptions {
+            index_contents: false,
+            ..on
+        };
+        assert_eq!(content_kind("memo.m4a", 500_000, &names_only), None);
     }
 
     #[test]
