@@ -1,6 +1,6 @@
 # What changed
 
-## Not released yet
+## Unreleased
 
 - **What is said in recordings can be searched**
   ([#55](https://github.com/prash-p/anything/issues/55)). Voice memos,
