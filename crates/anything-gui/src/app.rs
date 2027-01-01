@@ -4,15 +4,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anything_core::engine::{Engine, Status, WatchStatus};
+use anything_core::config::Config;
+use anything_core::engine::{Engine, SpeechStatus, Status, WatchStatus};
 use anything_core::filters::{self, Filter};
 use anything_core::fuzzy::Correction;
 use anything_core::moving::{self, Answer};
 use anything_core::ocr;
 use anything_core::query::{search_in, Now, SearchMode, SearchOptions};
 use anything_core::search::{SearchError, SearchRequest, SearchResults, SortKey, Suggestion};
+use anything_core::speech::models::{self as speech_models, Offered};
 use anything_core::table::split_path;
-use anything_core::text::format_count;
+use anything_core::text::{format_count, format_size};
 use eframe::egui::{self, Align, Align2, FontId, Key, Layout, Modifiers, RichText, TextEdit, Ui};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +24,7 @@ use crate::desktop::{Activation, Command, Desktop};
 use crate::dragout::{DragOut, Ended, Feedback};
 use crate::help::Help;
 use crate::icons::{self, Symbol};
+use crate::models::Models;
 use crate::openwith::{self, Program};
 use crate::platform;
 use crate::preview::{PreviewAction, PreviewPane};
@@ -432,6 +435,8 @@ pub struct AnythingApp {
     /// The answer to "start when I sign in?" in that question.
     closing_start_at_login: bool,
     updater: Updater,
+    /// Fetches speech models when asked to.
+    models: Models,
 }
 
 const SEARCH_BOX: &str = "anything-search-box";
@@ -449,6 +454,7 @@ impl AnythingApp {
         engine: Arc<Engine>,
         desktop: Desktop,
         updater: Updater,
+        models: Models,
         start: Start,
     ) -> Self {
         let ctx = &cc.egui_ctx;
@@ -542,6 +548,7 @@ impl AnythingApp {
             asking_about_closing: false,
             closing_start_at_login: false,
             updater,
+            models,
             engine,
         };
         if start.settings {
@@ -908,6 +915,50 @@ impl AnythingApp {
         }
     }
 
+    /// A speech model that was asked for is there.
+    fn model_arrived(&mut self, model: &'static Offered) {
+        // A model that was the only one in its folder was listened with
+        // without being named. Now that there are two it is named, so
+        // that it stays the one until another is chosen.
+        let config = self.engine.config();
+        if let Some(named) = speech_models::unnamed_before(&config, self.engine.paths(), model) {
+            let named = Config {
+                speech_model: named,
+                ..config
+            };
+            if let Err(e) = self.engine.set_config(named) {
+                log::warn!("cannot name the speech model in the settings: {e}");
+            }
+        }
+        if self.settings.is_open() {
+            // The one to listen with, once the settings are saved.
+            self.settings.model_arrived(model);
+            self.toast(format!("{} is there.", model.name), false);
+            return;
+        }
+        // The settings were saved before it arrived: it is what
+        // recordings are waiting for.
+        let config = self.engine.config();
+        let wanted = config.hears_recordings()
+            && speech_models::chosen(&config, self.engine.paths())
+                .is_none_or(|chosen| !chosen.is_file());
+        if !wanted {
+            self.toast(format!("{} is there.", model.name), false);
+            return;
+        }
+        let result = self.engine.set_config(Config {
+            speech_model: model.file.to_string(),
+            ..config
+        });
+        match result {
+            Ok(()) => self.toast(
+                format!("{} is there: recordings are listened to now.", model.name),
+                false,
+            ),
+            Err(e) => self.toast(format!("Cannot save the settings: {e}"), true),
+        }
+    }
+
     /// Housekeeping at the start of every frame.
     fn poll(&mut self, ctx: &egui::Context) {
         if self.status_at.elapsed() >= Duration::from_millis(200) {
@@ -919,6 +970,9 @@ impl AnythingApp {
                 Ok(done) => self.toast(done, false),
                 Err(failure) => self.toast(failure, true),
             }
+        }
+        while let Some(model) = self.models.take_arrived() {
+            self.model_arrived(model);
         }
         while let Ok(news) = self.paste_news.1.try_recv() {
             match news {
@@ -2478,7 +2532,10 @@ impl AnythingApp {
                     ));
                     if status.scanning_cloud {
                         label.on_hover_text(
-                            "Everything on this computer is listed already. A cloud drive                              that is mounted answers one folder at a time, over the network,                              so listing it takes as long as the drive takes; its files join                              the results as they are listed.",
+                            "Everything on this computer is listed already. A cloud drive \
+                             that is mounted answers one folder at a time, over the network, \
+                             so listing it takes as long as the drive takes; its files join \
+                             the results as they are listed.",
                         );
                     }
                 } else if status.content_pending > 0 {
@@ -2548,6 +2605,17 @@ impl AnythingApp {
                          read, and given back, the newest first. They take up no space on \
                          this computer afterwards, and join the results as they are read.",
                     );
+                } else if status.speech.listening {
+                    // Everything else is done; recordings are listened to
+                    // on the side.
+                    ui.spinner();
+                    ui.label(small(&listening_text(&status.speech), palette.dim))
+                        .on_hover_text(
+                            "What is said in recordings is written down in the background, \
+                             one recording at a time and the newest first. Everything else \
+                             can be searched meanwhile, and recordings join the results as \
+                             they are listened to.",
+                        );
                 } else {
                     match status.watch {
                         WatchStatus::Active => {
@@ -2641,6 +2709,75 @@ impl AnythingApp {
                             "Scanned documents and pictures are found by name only: nothing \
                              on this computer can read them yet.\n\n{}\n\nClick for the settings.",
                             ocr::how_to_get_one()
+                        ));
+                    if label.clicked() {
+                        self.settings.open_indexing(&self.engine, &self.desktop);
+                    }
+                }
+                if status.speech.enabled
+                    && status.speech.listener.is_none()
+                    && status.speech.waiting > 0
+                {
+                    let label = ui
+                        .add(
+                            egui::Label::new(small(
+                                &format!(
+                                    "{} recordings not listened to",
+                                    format_count(status.speech.waiting as u64)
+                                ),
+                                palette.warning,
+                            ))
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(format!(
+                            "Recordings are found by name only: {}.\n\nClick for the \
+                             settings, where a speech model can be fetched.",
+                            status
+                                .speech
+                                .problem
+                                .as_deref()
+                                .unwrap_or("nothing on this computer can listen to them yet")
+                        ));
+                    if label.clicked() {
+                        self.settings.open_indexing(&self.engine, &self.desktop);
+                    }
+                }
+                // A speech model on its way.
+                let fetch = self.models.view();
+                if let Some(fetching) = &fetch.fetching {
+                    ui.label(small("\u{B7}", palette.faint));
+                    let label = ui
+                        .add(
+                            egui::Label::new(small(
+                                &format!(
+                                    "Fetching {}  {} %",
+                                    fetching.model.name,
+                                    fetching.received * 100 / fetching.model.size.max(1)
+                                ),
+                                palette.dim,
+                            ))
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(format!(
+                            "{} of {} of the speech model have arrived. Click for the \
+                             settings.",
+                            format_size(fetching.received),
+                            format_size(fetching.model.size)
+                        ));
+                    if label.clicked() {
+                        self.settings.open_indexing(&self.engine, &self.desktop);
+                    }
+                } else if let Some((model, why)) = &fetch.failed {
+                    ui.label(small("\u{B7}", palette.faint));
+                    let label = ui
+                        .add(
+                            egui::Label::new(small("Speech model not fetched", palette.warning))
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(format!(
+                            "{} could not be fetched: {why}.\n\nClick for the settings, to \
+                             try again.",
+                            model.name
                         ));
                     if label.clicked() {
                         self.settings.open_indexing(&self.engine, &self.desktop);
@@ -2936,6 +3073,8 @@ impl AnythingApp {
                     "Scanned documents are still being read — more may appear."
                 } else if on_the_side && self.status.online.reading {
                     "Files that are kept online are still being read — more may appear."
+                } else if on_the_side && self.status.speech.listening {
+                    "Recordings are still being listened to — more may appear."
                 } else {
                     "Indexing is still in progress — more files will appear."
                 });
@@ -3645,6 +3784,30 @@ fn undo_hint(made: &moving::Made) -> String {
     )
 }
 
+/// What the status bar says while recordings are listened to.
+fn listening_text(speech: &SpeechStatus) -> String {
+    let mut text = String::from("Listening to recordings");
+    if let Some((file, piece, pieces)) = &speech.current {
+        let mut name: String = file.chars().take(36).collect();
+        if name.len() < file.len() {
+            name.push('\u{2026}');
+        }
+        text.push_str(&format!("  \u{B7}  {name}"));
+        // A recording is heard in pieces of half a minute at most: how
+        // far it has come.
+        if *pieces > 1 {
+            text.push_str(&format!(" ({} %)", piece.saturating_sub(1) * 100 / pieces));
+        }
+    }
+    if speech.waiting > 1 {
+        text.push_str(&format!(
+            "  \u{B7}  {} to go",
+            format_count(speech.waiting as u64 - 1)
+        ));
+    }
+    text
+}
+
 /// What the status bar says of files that are being moved, or moved back.
 fn moving_text(stand: &moving::Stand, back: bool) -> String {
     let mut text = String::from(match (back, stand.copying) {
@@ -4090,6 +4253,7 @@ impl eframe::App for AnythingApp {
             engine: &self.engine,
             desktop: &self.desktop,
             updater: &self.updater,
+            models: &self.models,
             recent_searches: self.searches.recent().len(),
         };
         if self

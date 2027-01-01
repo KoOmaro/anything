@@ -40,6 +40,7 @@ use tantivy_fst::Automaton;
 use crate::indexdir::{Faults, PatientDirectory};
 use crate::matcher::atom_is_content_evaluable;
 use crate::query::{AtomKind, Query, Scope, SearchMode, SearchOptions};
+use crate::speech::times;
 use crate::textmatch::{PhrasePattern, TextMatcher, TextPattern, TokenGlob};
 use crate::tokenizer::{AnythingTokenizer, TOKENIZER_NAME};
 
@@ -681,6 +682,18 @@ impl ContentIndex {
 
     /// The stored text of a document.
     pub fn text(&self, id: u64) -> Result<Option<String>> {
+        Ok(self.stored_text(id)?.map(times::strip))
+    }
+
+    /// The text of a document as [`Self::text`] gives it, and where in a
+    /// recording each of its lines is said (see [`times::split`]); no
+    /// times for anything but a recording.
+    pub fn timed_text(&self, id: u64) -> Result<Option<(String, times::Times)>> {
+        Ok(self.stored_text(id)?.map(times::split))
+    }
+
+    /// The text of a document as it was stored.
+    fn stored_text(&self, id: u64) -> Result<Option<String>> {
         let searcher = self.reader.searcher();
         let term = Term::from_field_u64(self.fields.id, id);
         for segment in searcher.segment_readers() {
@@ -946,7 +959,16 @@ impl ContentIndex {
                                     continue;
                                 };
                                 let text = document.get_first(body).and_then(|v| v.as_str());
-                                if text.is_some_and(|text| plan.text_matches(text)) {
+                                let matches = text.is_some_and(|text| {
+                                    if times::has_times(text) {
+                                        // The words as they are shown,
+                                        // without where they are said.
+                                        plan.text_matches(&times::strip(text.to_string()))
+                                    } else {
+                                        plan.text_matches(text)
+                                    }
+                                });
+                                if matches {
                                     kept.push(*hit);
                                 }
                             }

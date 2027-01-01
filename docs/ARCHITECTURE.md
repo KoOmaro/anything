@@ -843,9 +843,62 @@ it.
   other, is the transcriber's fault and not the recordings': the lane
   stops, says why in the status, and the recordings wait.
 
-Not done yet: a place for all this in the window (it is switched on with
-`anything-cli audio on`, and the window's engine then listens too), times
-in the results, and fetching recordings that a cloud keeps online.
+- **Times** (`speech/times.rs`). Where in a recording something is said
+  is part of what was heard, and it travels the way the pages of a PDF do:
+  in the text. The engine says where things are said as finely as the
+  model does — Parakeet for every word, Whisper for every sentence or so —
+  and `builtin.rs` makes lines of that: sentences, each with the
+  millisecond of the piece at which it begins. A piece is remembered as
+  one line of text with those times in it, and goes into the index a line
+  for each, in front of which stands its second of the recording, written
+  in characters that Unicode sets aside for a
+  program's own use (U+FDEF, then the digits as U+FDD0 to U+FDD9). To the
+  tokenizer they are not letters or digits, so they are no words, take no
+  position and cannot be searched for. `ContentIndex::text` hands out the
+  text without them, `timed_text` with the places and times beside it;
+  from that `Snippet::seconds` and `Preview::times` are filled, and the
+  searches that look at the text as it is written (regular expressions,
+  match case) look at it without them. Nothing else is stored, and the
+  format of the index is what it was. The alternative, looking the time
+  up in what the cache remembers when a result is shown, would have
+  cost nothing in the index and failed quietly: for recordings whose
+  memory was pruned, on drives that are unplugged, for files that went
+  online.
+- **Indexes from before.** Recordings that version 0.14.0 listened to
+  have no times in their text, and what was remembered of their pieces
+  has none either. `INDEX_FORMAT` 3 has them gone through once more
+  (`Table::requeue_kind`), and the identity of a listener says which
+  kind of memory it keeps (the `:2` at its end), so that they are
+  listened to again, in the background like everything else; until a
+  recording has had its turn it is found as before.
+- **Again** (`Engine::hear_again`). Another model or language makes
+  another listener, and a listener's memory is its own; but the
+  recordings that were listened to are `Indexed`, and are left alone. So
+  a change applies to what is listened to from then on, as for text
+  recognition, and going through what was there before is asked for: the
+  rows of recordings go back to `Pending`, and each keeps its document
+  until it has had its turn (the preview shows it meanwhile). A recording
+  that has gone online since it was heard is left as it is: it is not
+  fetched, and would wait for ever.
+- **Models** (`speech/models.rs`, and `models.rs` of the window). The core
+  knows a few models that were tried with it — for each the address of
+  one file at one revision, its size and its SHA-256 — which of them are
+  on the computer, and how the configuration names one: a model in the
+  `models` folder by its file name, so that an index that is carried
+  about finds it under any path, and any other file by its path. The core
+  fetches nothing. The window does, when Download is pressed in the
+  settings: with the code that fetches new versions (`update/fetch.rs`:
+  HTTPS only, also after a redirection, the system's certificates and
+  proxy, no cookie and no identifier), into `<file>.part`, which gets its
+  name when every byte is there and the SHA-256 is the one the program
+  carries. A download that stopped is continued with a `Range` request,
+  after what is there has been read back into the checksum; a server
+  that answers with the whole file is followed, and a leftover that does
+  not lead to the right file is thrown away and the download begun
+  again, once.
+
+Not done yet: listening on the graphics card, the sound of video files,
+and fetching recordings that a cloud keeps online.
 
 ## Showing pages (`pageview.rs`)
 
@@ -1299,7 +1352,10 @@ takes notes.
   `ANYTHING_TEST_SPEECH_MODEL` names one, the engine and `anything-cli`
   listen with it for real, and otherwise those tests say that they were
   skipped. CI fetches a small one, so that the speech engine is asked to
-  listen on every system it is built for.
+  listen on every system it is built for. The fetching of models
+  (`crates/anything-gui/src/models.rs`) is tested without a network, and
+  against a web server on the same computer for what only a connection
+  shows: a download that ends early, and its continuation.
 - The reader of NTFS file tables (`ntfs/tests.rs`) is tested three ways:
   with records and whole small volumes built byte by byte, including the
   damaged and the absurd; with images of real volumes made by another

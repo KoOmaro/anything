@@ -86,6 +86,9 @@ pub struct ContentCounts {
     pub unread: usize,
     /// Pictures without any text in them: nothing wrong with those.
     pub wordless: usize,
+    /// Recordings that are found by what is said in them: they are among
+    /// `indexed`.
+    pub heard: usize,
     /// Recordings waiting to be listened to.
     pub unheard: usize,
     /// Recordings in which nobody says anything: nothing wrong with those
@@ -588,7 +591,10 @@ impl FileTable {
                 ContentState::Pending if is_picture => counts.unread += 1,
                 ContentState::Pending if is_recording => counts.unheard += 1,
                 ContentState::Pending => counts.pending += 1,
-                ContentState::Indexed => counts.indexed += 1,
+                ContentState::Indexed => {
+                    counts.indexed += 1;
+                    counts.heard += usize::from(is_recording);
+                }
                 ContentState::Failed if is_picture => counts.wordless += 1,
                 ContentState::Failed if is_recording => counts.speechless += 1,
                 ContentState::Failed => counts.failed += 1,
@@ -961,12 +967,18 @@ impl FileTable {
 
     /// Have every file of the given kind read again (used when a new
     /// version reads that kind differently). Returns how many there are.
+    ///
+    /// A recording whose contents are kept online stays as it is: it is
+    /// not fetched to be listened to, so it would wait for ever, and what
+    /// was heard in it while it was on the computer would be lost to it.
     pub fn requeue_kind(&mut self, kind: ContentKind) -> usize {
         let mut count = 0;
         for i in 0..self.len() as u32 {
+            let stays = kind == ContentKind::Audio && self.flags[i as usize] & FLAG_ONLINE != 0;
             if self.is_live(i)
                 && self.kinds[i as usize] == kind as u8
                 && self.content_state(i) != ContentState::Pending
+                && !stays
             {
                 self.set_state_bits(i, ContentState::Pending);
                 count += 1;
@@ -2016,6 +2028,7 @@ mod tests {
         let counts = ContentCounts {
             pending: 1,
             indexed: 1,
+            heard: 1,
             unheard: 1,
             speechless: 1,
             online_recordings: 1,
@@ -2320,6 +2333,18 @@ mod tests {
         let changes = t.generation();
         assert_eq!(t.requeue_kind(ContentKind::Pdf), 0);
         assert_eq!(t.generation(), changes);
+
+        // Recordings are listened to again, but for one that has gone
+        // online since it was heard: it would wait for ever, and keeps
+        // what was heard in it.
+        let memo = put(&mut t, root, "memo.m4a", of_kind(ContentKind::Audio, 10, 1)).index;
+        let away = put(&mut t, root, "away.m4a", online(ContentKind::Audio, 10, 1)).index;
+        t.set_content_state(memo, ContentState::Indexed);
+        t.set_content_state(away, ContentState::Indexed);
+        assert_eq!(t.requeue_kind(ContentKind::Audio), 1);
+        assert_eq!(t.awaiting_hearing(), [memo]);
+        assert_eq!(t.content_state(away), ContentState::Indexed);
+        assert_eq!(t.requeue_kind(ContentKind::Audio), 0);
     }
 
     #[test]

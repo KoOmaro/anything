@@ -1216,6 +1216,26 @@ fn recordings_are_listened_to_on_request() {
     );
     assert_eq!(sandbox.names(&["houston", "ext:opus"]), ["radio.opus"]);
     assert!(sandbox.ok(&["audio"]).contains("however long"));
+    // What is found is found with the time at which it is said: where
+    // other files have the number of the line.
+    let lines = sandbox.ok(&["search", "-c", "houston", "ext:mp3"]);
+    let place = lines
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("0:0"))
+        .unwrap_or_else(|| panic!("no time in: {lines}"));
+    assert!(place.to_lowercase().contains("houston"), "{lines}");
+    let json = sandbox.ok(&["search", "--json", "-c", "houston", "ext:mp3"]);
+    let seconds = json
+        .split("\"seconds\":")
+        .nth(1)
+        .and_then(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no seconds in: {json}"));
+    assert!((1..=9).contains(&seconds), "{json}");
     let heard = sandbox.run(&["extract", "--times", recording]);
     assert!(heard.status.success(), "{}", stderr(&heard));
     let text = String::from_utf8_lossy(&heard.stdout);
@@ -1223,6 +1243,8 @@ fn recordings_are_listened_to_on_request() {
         text.starts_with("[0:0") && text.contains("Houston"),
         "{text}"
     );
+    // A line for every sentence or so, not one for the recording.
+    assert!(text.lines().count() >= 2, "{text}");
     assert!(
         stderr(&heard).contains("of speech in 0:12"),
         "{}",
@@ -1236,6 +1258,19 @@ fn recordings_are_listened_to_on_request() {
     assert_eq!(sandbox.names(&["radio"]), ["radio.mp3", "radio.opus"]);
     let summary = sandbox.ok(&["audio", "on"]);
     assert!(!summary.contains("listened to 0:"), "{summary}");
+    assert_eq!(
+        sandbox.names(&["-c", "houston"]),
+        ["radio.mp3", "radio.opus"]
+    );
+    // Nor when they are gone through again with nothing changed. Told
+    // another language (so far it was English: now the model is to find
+    // out), they are left as they are, unless asked to be gone through.
+    let summary = sandbox.ok(&["audio", "on", "--again"]);
+    assert!(!summary.contains("listened to 0:"), "{summary}");
+    let summary = sandbox.ok(&["audio", "on", "--language", "auto"]);
+    assert!(!summary.contains("listened to 0:"), "{summary}");
+    let summary = sandbox.ok(&["audio", "on", "--again"]);
+    assert!(summary.contains("listened to 0:"), "{summary}");
     assert_eq!(
         sandbox.names(&["-c", "houston"]),
         ["radio.mp3", "radio.opus"]

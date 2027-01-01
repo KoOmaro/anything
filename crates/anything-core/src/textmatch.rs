@@ -373,6 +373,11 @@ pub struct Snippet {
     pub text: String,
     /// Byte ranges of `text` to highlight; sorted and disjoint.
     pub highlights: Vec<(usize, usize)>,
+    /// Where in the document the first match that the excerpt shows
+    /// begins, in bytes; without a match, where the excerpt does.
+    pub at: usize,
+    /// For a recording: the second of it at which that match is said.
+    pub seconds: Option<u32>,
 }
 
 fn floor_char_boundary(text: &str, mut pos: usize) -> usize {
@@ -483,6 +488,8 @@ pub fn make_snippet(text: &str, matches: &[TextMatch], max_bytes: usize) -> Snip
     Snippet {
         text: out,
         highlights,
+        at: ranges.first().map_or(start, |&(first, _)| start + first),
+        seconds: None,
     }
 }
 

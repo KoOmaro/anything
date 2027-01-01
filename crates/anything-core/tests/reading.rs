@@ -575,7 +575,7 @@ fn an_index_from_before_reads_its_pdfs_again() {
         assert!(engine.wait_idle(WAIT));
         assert_eq!(engine.status().files_read, 3);
     }
-    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "2");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "3");
     // An index of today is left alone.
     {
         let engine = open(&env, Recognition::Off);
@@ -592,7 +592,7 @@ fn an_index_from_before_reads_its_pdfs_again() {
         assert_eq!(status.ocr.waiting, 2);
         assert_eq!(found(&engine, "albatross"), ["mixed.pdf"]);
     }
-    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "2");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "3");
 }
 
 /// A recogniser that the program around the engine brought along (as the

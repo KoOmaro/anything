@@ -2,8 +2,10 @@
 //!
 //! Once a day, and a little after it starts, the program fetches the
 //! description of the newest release ([`feed`]) and compares versions.
-//! That request is the only thing this program ever sends anywhere, it
+//! That request is the only one this program ever makes by itself, it
 //! says nothing but the program's version, and the settings switch it off.
+//! (The other request there is, for a speech model, is made when the user
+//! presses Download for one: see [`crate::models`].)
 //!
 //! A newer version is offered in the window; nothing is installed without
 //! the user saying so. When they do, the download is fetched ([`fetch`]),

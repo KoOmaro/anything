@@ -26,6 +26,7 @@ use crate::extract::PAGE_BREAK;
 use crate::fuzzy::{self, Correction};
 use crate::matcher::{atom_is_content_evaluable, EntryExpr, Side};
 use crate::query::{parse, Atom, AtomKind, Now, Query, Scope, SearchMode, SearchOptions};
+use crate::speech::times::time_at;
 use crate::table::FileTable;
 use crate::text::fold_char;
 use crate::textmatch::{make_snippet, merge_ranges, Snippet, TokenGlob};
@@ -705,11 +706,15 @@ pub fn snippet(
     id: u64,
     max_bytes: usize,
 ) -> Result<Option<Snippet>, ContentError> {
-    let Some(text) = content.text(id)? else {
+    let Some((text, times)) = content.timed_text(id)? else {
         return Ok(None);
     };
     let matches = plan.matcher.find(&text, 64);
-    Ok(Some(make_snippet(&text, &matches, max_bytes)))
+    let mut snippet = make_snippet(&text, &matches, max_bytes);
+    if !snippet.highlights.is_empty() {
+        snippet.seconds = time_at(&times, snippet.at);
+    }
+    Ok(Some(snippet))
 }
 
 /// The text of a document with all query matches located.
@@ -725,6 +730,9 @@ pub struct Preview {
     /// Where in `text` the second and every further page begins, for
     /// documents that have pages (PDF files, faxes). Ascending.
     pub page_starts: Vec<usize>,
+    /// For a recording: where in `text` each piece of it begins, and the
+    /// second of the recording at which it is said. Ascending.
+    pub times: crate::speech::times::Times,
 }
 
 impl Preview {
@@ -754,6 +762,12 @@ impl Preview {
     pub fn page_count(&self) -> usize {
         self.page_starts.len() + 1
     }
+
+    /// For a recording: the second of it at which what stands at
+    /// `offset` is said.
+    pub fn seconds_at(&self, offset: usize) -> Option<u32> {
+        time_at(&self.times, offset)
+    }
 }
 
 /// Load a document's text (at most `max_bytes`) and locate up to
@@ -765,7 +779,7 @@ pub fn preview(
     max_bytes: usize,
     max_matches: usize,
 ) -> Result<Option<Preview>, ContentError> {
-    let Some(mut text) = content.text(id)? else {
+    let Some((mut text, mut times)) = content.timed_text(id)? else {
         return Ok(None);
     };
     let truncated = text.len() > max_bytes;
@@ -775,6 +789,7 @@ pub fn preview(
             cut -= 1;
         }
         text.truncate(cut);
+        times.retain(|&(start, _)| start < cut);
     }
     let highlights = merge_ranges(&plan.matcher.find(&text, max_matches));
     // Page breaks are kept in the index as form feeds: one byte, as is the
@@ -790,6 +805,7 @@ pub fn preview(
         highlights,
         truncated,
         page_starts,
+        times,
     }))
 }
 

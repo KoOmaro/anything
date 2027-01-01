@@ -142,7 +142,7 @@ const FETCH_FAREWELL: Duration = Duration::from_secs(5);
 /// tell the folder from another one (see [`place::came_along`]).
 const KNOWN_NAMES: usize = 64;
 /// Version of what the index holds; see `upgrade_index`.
-const INDEX_FORMAT: u32 = 2;
+const INDEX_FORMAT: u32 = 3;
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -434,6 +434,11 @@ pub struct SpeechStatus {
     /// Recordings whose contents are kept online: they are not fetched to
     /// be listened to.
     pub online: usize,
+    /// Recordings that were listened to, and are found by what is said in
+    /// them.
+    pub heard: usize,
+    /// Recordings that were listened to, in which nobody says anything.
+    pub speechless: usize,
 }
 
 enum Command {
@@ -441,6 +446,8 @@ enum Command {
     Rescan(Option<String>),
     /// The configuration changed.
     Reconfigure,
+    /// Every recording is to be gone through again.
+    HearAgain,
     Fs(FsEvents),
     Shutdown,
 }
@@ -834,6 +841,17 @@ impl Engine {
         self.send(Command::Rescan(None));
     }
 
+    /// Have every recording gone through again, with the speech model and
+    /// the language of the settings as they are now: for after those were
+    /// changed, which by itself applies to what is listened to from then
+    /// on. What this model has heard before is remembered and not
+    /// listened to again; until a recording has had its turn it is found
+    /// by what was heard in it before. Nothing happens in an engine that
+    /// does not own the index.
+    pub fn hear_again(&self) {
+        self.send(Command::HearAgain);
+    }
+
     /// The files at these paths were created, changed or deleted, and the
     /// caller knows it: by its own doing, as when it moved them to the
     /// trash. Their folders are looked at again right away, whether the
@@ -1141,6 +1159,12 @@ impl Carried {
 ///
 /// Format 2 keeps the pages of a PDF apart and knows which of them are
 /// scans; an index from before reads its PDFs once more to find out.
+/// Format 3 knows where in a recording each line of its text is said; an
+/// index from before goes through its recordings once more. They are
+/// listened to again for that, in the background like everything that
+/// is listened to: what was remembered of them has no times in it (see
+/// `Transcriber::find`). Until a recording has had its turn, it is found
+/// by what was heard in it before.
 fn upgrade_index(paths: &DataPaths, table: &mut FileTable, loaded: bool) {
     let marker = paths.data_dir.join("index-format");
     let found: u32 = std::fs::read_to_string(&marker)
@@ -1151,15 +1175,28 @@ fn upgrade_index(paths: &DataPaths, table: &mut FileTable, loaded: bool) {
     if found >= INDEX_FORMAT {
         return;
     }
+    let mut again = 0;
     if loaded && found < 2 {
-        let again = table.requeue_kind(ContentKind::Pdf);
-        if again > 0 {
-            log::info!("index from an earlier version: reading {again} PDF files again");
-            // The note must not outlive a crash that the table does not.
-            if let Err(e) = table.save(&paths.table_file()) {
-                log::warn!("cannot save the file table: {e}");
-                return;
-            }
+        let pdfs = table.requeue_kind(ContentKind::Pdf);
+        if pdfs > 0 {
+            log::info!("index from an earlier version: reading {pdfs} PDF files again");
+        }
+        again += pdfs;
+    }
+    if loaded && found < 3 {
+        let recordings = table.requeue_kind(ContentKind::Audio);
+        if recordings > 0 {
+            log::info!(
+                "index from an earlier version: going through {recordings} recordings again"
+            );
+        }
+        again += recordings;
+    }
+    if again > 0 {
+        // The note must not outlive a crash that the table does not.
+        if let Err(e) = table.save(&paths.table_file()) {
+            log::warn!("cannot save the file table: {e}");
+            return;
         }
     }
     if let Err(e) = std::fs::write(&marker, format!("{INDEX_FORMAT}\n")) {
@@ -1199,6 +1236,8 @@ fn publish_counts(shared: &Shared) {
     status.speech.enabled = hears;
     status.speech.waiting = counts.unheard;
     status.speech.online = counts.online_recordings;
+    status.speech.heard = counts.heard;
+    status.speech.speechless = counts.speechless;
     status.online.enabled = reads_online;
     status.rescans_automatically = automatically;
     status.last_checked = last_checked;
@@ -2121,8 +2160,9 @@ fn hear_recording(listener: &Listener, extractor: &mut Extractor, job: &Job) -> 
         if let Some(words) = words {
             heard += 1;
             if !words.is_empty() {
-                text.push_str(&words);
-                text.push('\n');
+                // With the second at which it is said, for whoever finds
+                // it there (see `speech::times`).
+                crate::speech::times::place(piece.start_ms, &words, &mut text);
             }
         }
     }
@@ -3023,6 +3063,33 @@ impl Coordinator {
         self.need_hearing_refill = true;
     }
 
+    /// Line every recording up to be gone through again (see
+    /// [`Engine::hear_again`]).
+    fn hear_again(&mut self) {
+        if !self.config.hears_recordings() {
+            return;
+        }
+        // What was heard just now and has not reached the table yet was
+        // heard as before: it has its turn again like everything else.
+        let awaiting_commit = &mut self.awaiting_commit;
+        self.marks.retain(|mark| {
+            let heard = mark.lane == Lane::Hear;
+            if heard {
+                awaiting_commit.remove(&mark.id);
+            }
+            !heard
+        });
+        self.heard_marks = 0;
+        let again = self.shared.table.write().requeue_kind(ContentKind::Audio);
+        if again > 0 {
+            log::info!("{again} recordings are gone through again");
+            self.table_dirty = true;
+        }
+        self.need_hearing_refill = true;
+        self.hearing_refill_at = None;
+        self.status_dirty = true;
+    }
+
     fn stop_listeners(&mut self) {
         if let Some(pool) = self.listeners.take() {
             // A long recording is given up at its next piece; what was
@@ -3099,6 +3166,10 @@ impl Coordinator {
                 Command::Shutdown => return true,
                 Command::Reconfigure => {
                     self.apply_config(true);
+                    self.command_applied();
+                }
+                Command::HearAgain => {
+                    self.hear_again();
                     self.command_applied();
                 }
                 Command::Rescan(root) => {
@@ -4695,6 +4766,8 @@ impl Coordinator {
                 },
                 seconds_heard: self.hear_progress.heard_ms.load(Ordering::Relaxed) / 1000,
                 online: counts.online_recordings,
+                heard: counts.heard + heard_ok,
+                speechless: counts.speechless + (heard_done - heard_ok),
             },
             file_table: match &self.tables {
                 Some(tables) if self.config.ntfs_fast_scan => tables.latest(),

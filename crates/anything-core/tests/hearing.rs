@@ -409,6 +409,190 @@ fn a_recording_that_changed_is_heard_again() {
     engine.shutdown();
 }
 
+/// The results for `text`, and the id of the file called `name` in them.
+fn hit(engine: &Engine, text: &str, name: &str) -> (anything_core::search::SearchResults, u64) {
+    let request = SearchRequest {
+        text: text.into(),
+        ..Default::default()
+    };
+    let results = engine.search(&request, &AtomicBool::new(false)).unwrap();
+    let id = results
+        .hits
+        .iter()
+        .map(|hit| hit.id)
+        .find(|id| engine.entry(*id).is_some_and(|info| info.name == name))
+        .unwrap_or_else(|| panic!("{name} is not found by {text}"));
+    (results, id)
+}
+
+#[test]
+fn what_is_found_in_a_recording_is_found_with_its_time() {
+    let env = env();
+    memo(&env, "memo.wav", 3);
+    std::fs::write(env.docs.join("notes.txt"), "the harbour at 10:15").unwrap();
+    let (_stand_in, transcription) = stand_in();
+    let engine = open(&env, transcription);
+    index(&engine, &env, true);
+
+    // The harbour is mentioned ten seconds in, after the walrus at one.
+    let (results, id) = hit(&engine, "content:harbour", "memo.wav");
+    let snippet = engine.snippet(&results.plan, id, 200).unwrap();
+    assert_eq!(snippet.text, "walrus harbour");
+    assert_eq!(snippet.highlights, [(7, 14)]);
+    assert!(
+        matches!(snippet.seconds, Some(9..=11)),
+        "{:?}",
+        snippet.seconds
+    );
+    let preview = engine.preview(&results.plan, id, 1 << 20, 100).unwrap();
+    assert_eq!(preview.text, "walrus\nharbour\n");
+    assert_eq!(preview.highlights, [(7, 14)]);
+    assert_eq!(preview.times.len(), 2, "{:?}", preview.times);
+    assert_eq!(preview.times[0].0, 0);
+    assert!(preview.times[0].1 <= 1, "{:?}", preview.times);
+    assert_eq!(preview.times[1].0, 7);
+    assert_eq!(preview.seconds_at(7), snippet.seconds);
+    assert_eq!(preview.seconds_at(3), Some(preview.times[0].1));
+    // A preview that is cut short has the times of what it shows.
+    let short = engine.preview(&results.plan, id, 5, 100).unwrap();
+    assert_eq!(short.text, "walru");
+    assert_eq!(short.times.len(), 1);
+
+    // Found by its name, a recording has an excerpt and no time.
+    let (results, id) = hit(&engine, "memo", "memo.wav");
+    let snippet = engine.snippet(&results.plan, id, 200).unwrap();
+    assert_eq!(snippet.text, "walrus harbour");
+    assert_eq!(snippet.seconds, None);
+
+    // What is not a recording has no times, whatever numbers are in it.
+    let (results, id) = hit(&engine, "content:harbour", "notes.txt");
+    let snippet = engine.snippet(&results.plan, id, 200).unwrap();
+    assert_eq!(snippet.seconds, None);
+    let preview = engine.preview(&results.plan, id, 1 << 20, 100).unwrap();
+    assert!(preview.times.is_empty());
+
+    // The times are no part of what is searched: not as numbers, and not
+    // in the way of a search that looks at the text as it is written.
+    assert_eq!(found(&engine, "content:10"), ["notes.txt"]);
+    let exact = SearchRequest {
+        text: "^harbour$".into(),
+        options: SearchOptions {
+            mode: anything_core::query::SearchMode::Contents,
+            regex: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let results = engine.search(&exact, &AtomicBool::new(false)).unwrap();
+    let names: Vec<String> = results
+        .hits
+        .iter()
+        .filter_map(|hit| engine.entry(hit.id))
+        .map(|info| info.name)
+        .collect();
+    assert_eq!(names, ["memo.wav"]);
+    engine.shutdown();
+}
+
+#[test]
+fn recordings_are_listened_to_again_on_request() {
+    let env = env();
+    memo(&env, "memo.wav", 3);
+    record(&env, "silence.wav", &[Quiet(20.0)], 1);
+    let (stand_in, transcription) = stand_in();
+    let engine = open(&env, transcription);
+    index(&engine, &env, true);
+    assert_eq!(stand_in.calls().len(), 2);
+    let status = engine.status();
+    assert_eq!((status.speech.heard, status.speech.speechless), (1, 1));
+
+    // Asked for with nothing changed, nothing is listened to: what this
+    // transcriber heard is remembered.
+    engine.hear_again();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(stand_in.calls().len(), 2);
+    assert_eq!(found(&engine, "content:harbour"), ["memo.wav"]);
+
+    // Another language applies to what comes after...
+    configure(&engine, |config| config.speech_language = "de".into());
+    assert_eq!(stand_in.calls().len(), 2);
+    assert!(found(&engine, "content:spokende").is_empty());
+    // ...and, when asked for, to what was there before.
+    engine.hear_again();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(stand_in.calls().len(), 4);
+    assert_eq!(found(&engine, "content:spokende"), ["memo.wav"]);
+    assert_eq!(found(&engine, "content:harbour"), ["memo.wav"]);
+    let status = engine.status();
+    assert_eq!((status.speech.heard, status.speech.speechless), (1, 1));
+    assert_eq!(status.speech.waiting, 0);
+    assert_eq!(state_of(&engine, "silence.wav"), ContentState::Failed);
+
+    // Where recordings are not listened to, there is nothing to do.
+    configure(&engine, |config| config.speech = false);
+    engine.hear_again();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(stand_in.calls().len(), 4);
+    assert_eq!(state_of(&engine, "memo.wav"), ContentState::None);
+    engine.shutdown();
+}
+
+#[test]
+fn an_index_from_before_learns_where_things_are_said() {
+    let env = env();
+    memo(&env, "memo.wav", 3);
+    let paths = DataPaths::in_dir(&env.home);
+    let marker = paths.data_dir.join("index-format");
+    let (stand_in, transcription) = stand_in();
+    {
+        let engine = open(&env, transcription.clone());
+        index(&engine, &env, true);
+        assert_eq!(stand_in.calls().len(), 2);
+        engine.shutdown();
+    }
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "3");
+
+    // An index of today is left alone, even with nothing remembered of
+    // what was heard.
+    let remembered = paths.speech_cache_dir();
+    let aside = env.home.join("speech aside");
+    std::fs::rename(&remembered, &aside).unwrap();
+    {
+        let engine = open(&env, transcription.clone());
+        assert!(engine.wait_idle(WAIT));
+        assert_eq!(stand_in.calls().len(), 2);
+        assert_eq!(found(&engine, "content:harbour"), ["memo.wav"]);
+        engine.shutdown();
+    }
+    let _ = std::fs::remove_dir_all(&remembered);
+    std::fs::rename(&aside, &remembered).unwrap();
+
+    // One from the version before goes through its recordings once more,
+    // and listens to none of them: what was heard is remembered.
+    std::fs::write(&marker, "2\n").unwrap();
+    {
+        let engine = open(&env, transcription.clone());
+        assert!(engine.wait_idle(WAIT));
+        assert_eq!(stand_in.calls().len(), 2);
+        let (results, id) = hit(&engine, "content:harbour", "memo.wav");
+        let snippet = engine.snippet(&results.plan, id, 200).unwrap();
+        assert!(snippet.seconds.is_some());
+        engine.shutdown();
+    }
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "3");
+
+    // That it did go through them shows where nothing is remembered.
+    std::fs::write(&marker, "2\n").unwrap();
+    std::fs::remove_dir_all(&remembered).unwrap();
+    {
+        let engine = open(&env, transcription);
+        assert!(engine.wait_idle(WAIT));
+        assert_eq!(stand_in.calls().len(), 4);
+        assert_eq!(found(&engine, "content:harbour"), ["memo.wav"]);
+        engine.shutdown();
+    }
+}
+
 #[test]
 fn a_long_recording_is_heard_up_to_the_limit() {
     let env = env();
@@ -702,6 +886,30 @@ mod built_in {
             ["radio.mp3", "radio.opus"]
         );
         assert!(status.speech.seconds_heard >= 12, "{status:?}");
+
+        // Found with the time at which it is said: the sentence's, which
+        // a model says within the stretch of talk it was given.
+        let (results, id) = hit(&engine, "content:houston", "radio.mp3");
+        let snippet = engine.snippet(&results.plan, id, 200).unwrap();
+        assert!(
+            matches!(snippet.seconds, Some(1..=9)),
+            "{:?} in {:?}",
+            snippet.seconds,
+            snippet.text
+        );
+        let preview = engine.preview(&results.plan, id, 1 << 20, 100).unwrap();
+        assert!(preview.times.len() >= 2, "{:?}", preview.times);
+        assert!(preview.times.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(preview.times.iter().all(|(_, seconds)| *seconds <= 12));
+        assert!(
+            preview
+                .text
+                .chars()
+                .all(|c| !('\u{FDD0}'..='\u{FDEF}').contains(&c)),
+            "{:?}",
+            preview.text
+        );
+        assert_eq!(preview.text.lines().count(), preview.times.len());
         engine.shutdown();
     }
 }
