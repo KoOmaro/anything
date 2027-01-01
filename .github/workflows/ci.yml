@@ -115,8 +115,39 @@ jobs:
           $ocr = Get-WindowsCapability -Online -Name "Language.OCR~~~en-US~0.0.1.0"
           $ocr | Format-List Name, State
           if ($ocr.State -ne "Installed") { Add-WindowsCapability -Online -Name $ocr.Name }
+      # What is said in recordings is heard by a speech model, which is not
+      # part of the program and too large for the repository. Without one
+      # the tests that listen for real skip themselves, and the speech
+      # engine, the one part of the program that is not Rust, would be
+      # built on every system and asked nothing but where somebody speaks.
+      # So a small model (Whisper base, 85 MB) is fetched, once, and kept.
+      - name: Speech model
+        id: speech-model
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/speech
+          key: speech-model-${{ runner.os }}-81c069428bc8
+      - name: Fetch the speech model
+        if: steps.speech-model.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/speech"
+          curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+            -o "$RUNNER_TEMP/speech/whisper-base-Q8_0.gguf" \
+            https://huggingface.co/handy-computer/whisper-base-gguf/resolve/42fcd2077de47c36d779309e0e91b76ec620f56d/whisper-base-Q8_0.gguf
+      - name: The speech model is the one that is meant
+        shell: bash
+        run: |
+          sum=81c069428bc8a24551a8169cf31cf09bcfd9d4cf50389ae281323c9aa9648c81
+          if command -v sha256sum > /dev/null; then
+            echo "$sum  $RUNNER_TEMP/speech/whisper-base-Q8_0.gguf" | sha256sum -c -
+          else
+            echo "$sum  $RUNNER_TEMP/speech/whisper-base-Q8_0.gguf" | shasum -a 256 -c -
+          fi
       - run: cargo test --workspace --locked --no-fail-fast --config .github/cargo-ci.toml
         env:
+          # The tests that listen to a recording with a real speech model.
+          ANYTHING_TEST_SPEECH_MODEL: ${{ runner.temp }}/speech/whisper-base-Q8_0.gguf
           # The Windows machines run as administrator, which reading the
           # file table of a drive takes: there, the tests that do so must
           # not skip themselves.
@@ -149,8 +180,15 @@ jobs:
           for page in upside-down.png upside-down-page.png; do
             ./target/debug/anything-cli extract "crates/anything-core/tests/fixtures/ocr/$page" | head -n 12 || true
           done
-      # On a Mac the program is an application: put together as a release
-      # puts it together, and looked at.
+      # The same for recordings: the program that the tests built has to
+      # hear what is said in one, or the listening tests have tested nothing.
+      - name: Listening on this runner
+        shell: bash
+        run: |
+          export ANYTHING_CONFIG_DIR="$RUNNER_TEMP/listening/config" ANYTHING_DATA_DIR="$RUNNER_TEMP/listening/data"
+          ./target/debug/anything-cli audio on --model "$RUNNER_TEMP/speech/whisper-base-Q8_0.gguf"
+          ./target/debug/anything-cli extract --times crates/anything-core/tests/fixtures/speech/radio.mp3 | tee heard.txt
+          grep -qi "houston" heard.txt
       - name: The application for a Mac
         if: runner.os == 'macOS'
         run: |

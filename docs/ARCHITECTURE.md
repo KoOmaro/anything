@@ -1298,7 +1298,8 @@ takes notes.
   A speech model is too large to be part of the tests; where
   `ANYTHING_TEST_SPEECH_MODEL` names one, the engine and `anything-cli`
   listen with it for real, and otherwise those tests say that they were
-  skipped.
+  skipped. CI fetches a small one, so that the speech engine is asked to
+  listen on every system it is built for.
 - The reader of NTFS file tables (`ntfs/tests.rs`) is tested three ways:
   with records and whole small volumes built byte by byte, including the
   damaged and the absurd; with images of real volumes made by another
