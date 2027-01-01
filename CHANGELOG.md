@@ -1,6 +1,6 @@
 # What changed
 
-## Unreleased
+## 0.14.0
 
 - **What is said in recordings can be searched**
   ([#55](https://github.com/prash-p/anything/issues/55)). Voice memos,
@@ -10,7 +10,9 @@
   command line: `anything-cli audio on --model <file>`, with a model in
   the format of [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)
   (Whisper, Parakeet and others), which is not part of the download. Once
-  it is on, the window listens as well, without showing it yet.
+  it is on, the window listens as well, without showing it yet. Where to
+  get a model, and everything else, is in the
+  [README](https://github.com/prash-p/anything#recordings).
   - `mp3`, `m4a`, `aac`, `wav`, `flac`, `ogg`, `opus`, `aiff`, `caf` and
     `mka` are listened to. Music, noise and silence are told from speech
     beforehand and passed over.
