@@ -17,6 +17,7 @@ use anything_core::ocr::{PageText, UNITS};
 use anything_core::pageview::{self, current_spot, marks, Marks, PageViewer};
 use anything_core::query::SearchOptions;
 use anything_core::search::Preview;
+use anything_core::speech::clock;
 use anything_core::table::ContentState;
 use eframe::egui::{
     self, text::CCursor, text::LayoutJob, Align, Color32, FontId, Rect, RichText, ScrollArea,
@@ -54,6 +55,18 @@ const KEPT_ONLINE: &str = "This file is kept online, and its contents have not b
 const WAITING_FOR_RECOGNITION: &str =
     "A scan: its text has not been read yet. Text recognition works through \
      scanned documents and pictures in the background, the newest first.";
+const WAITING_TO_BE_HEARD: &str =
+    "A recording that has not been listened to yet. Recordings are listened to in the \
+     background, one at a time and the newest first, when nothing else is to be indexed.";
+const RECORDING_KEPT_ONLINE: &str =
+    "This recording is kept online. Recordings are not fetched to be listened to: it is \
+     found by its name.";
+const NOTHING_HEARD: &str =
+    "Nothing that is said was made out in this recording: it may be music or noise, or \
+     a kind of sound file that cannot be listened to.";
+const RECORDING_NOT_HEARD: &str =
+    "A recording, found by its name. Anything can also find recordings by what is said \
+     in them: see Settings, Indexing.";
 
 /// What the preview shows: a file as matched by a particular query.
 #[derive(Clone, PartialEq)]
@@ -275,9 +288,22 @@ impl PreviewPane {
             Body::Note("Folder")
         } else {
             let picture = row.info.kind == Some(ContentKind::Image);
+            let recording = row.info.kind == Some(ContentKind::Audio);
             match row.info.content {
                 // A document with scanned pages may have typed ones too.
                 ContentState::Indexed | ContentState::Scanned => {
+                    self.worker.submit(Job {
+                        key: key.clone(),
+                        plan: set.results.plan.clone(),
+                    });
+                    Body::Loading
+                }
+                ContentState::Pending if recording && row.info.online => {
+                    Body::Note(RECORDING_KEPT_ONLINE)
+                }
+                // One that is gone through again has what was heard in
+                // it before until it has had its turn: see whether.
+                ContentState::Pending if recording => {
                     self.worker.submit(Job {
                         key: key.clone(),
                         plan: set.results.plan.clone(),
@@ -289,6 +315,10 @@ impl PreviewPane {
                 ContentState::Pending => Body::Note("Waiting to be indexed…"),
                 ContentState::Failed if picture => {
                     Body::Note("No writing was found in this picture.")
+                }
+                ContentState::Failed if recording => Body::Note(NOTHING_HEARD),
+                ContentState::None if filetypes::is_speech_name(&row.info.name) => {
+                    Body::Note(RECORDING_NOT_HEARD)
                 }
                 ContentState::Failed => Body::Note(
                     "No text could be read from this file. It may be encrypted, damaged, \
@@ -320,8 +350,13 @@ impl PreviewPane {
                 .row
                 .as_ref()
                 .is_some_and(|row| row.info.content == ContentState::Scanned);
+            let unheard = self.row.as_ref().is_some_and(|row| {
+                row.info.kind == Some(ContentKind::Audio)
+                    && row.info.content == ContentState::Pending
+            });
             self.body = match done.preview {
                 None if scan => Body::Note(WAITING_FOR_RECOGNITION),
+                None if unheard => Body::Note(WAITING_TO_BE_HEARD),
                 None => Body::Note("The text of this file is not available."),
                 Some(preview) => {
                     let parts = paginate(&preview.text, PART_BYTES);
@@ -532,6 +567,16 @@ impl PreviewPane {
                         self.current_match + 1,
                         anything_core::text::format_count(count as u64),
                     )));
+                    // In a recording: where it is said.
+                    let said_at = loaded
+                        .preview
+                        .highlights
+                        .get(self.current_match)
+                        .and_then(|&(start, _)| loaded.preview.seconds_at(start));
+                    if let Some(seconds) = said_at {
+                        ui.label(small(format!("·  at {}", clock(u64::from(seconds) * 1000))))
+                            .on_hover_text("Where in the recording this is said.");
+                    }
                 }
                 if !as_pages && loaded.parts.len() > 1 {
                     ui.label(small(format!(
@@ -814,11 +859,23 @@ impl PreviewPane {
                         {
                             turn_part = Some(part - 1);
                         }
+                        // A recording: each piece with the time at which
+                        // it is said in front of it.
+                        let times: Vec<(usize, String)> = loaded
+                            .preview
+                            .times
+                            .iter()
+                            .filter(|(at, _)| (start..end).contains(at))
+                            .map(|&(at, seconds)| {
+                                (at, format!("{}  ", clock(u64::from(seconds) * 1000)))
+                            })
+                            .collect();
                         let mut job = part_job(
                             &text[start..end],
                             start,
                             matches,
                             current,
+                            &times,
                             &font,
                             text_color,
                             palette,
@@ -830,7 +887,12 @@ impl PreviewPane {
                         if scroll_to_match {
                             if let Some((match_start, _)) = current {
                                 if (start..end).contains(&match_start) {
-                                    let chars = text[start..match_start].chars().count();
+                                    let chars = text[start..match_start].chars().count()
+                                        + times
+                                            .iter()
+                                            .take_while(|(at, _)| *at <= match_start)
+                                            .map(|(_, time)| time.chars().count())
+                                            .sum::<usize>();
                                     let galley = ui.painter().layout_job(job);
                                     let spot = galley
                                         .pos_from_cursor(CCursor::new(chars))
@@ -976,17 +1038,49 @@ fn part_of(parts: &[(usize, usize)], offset: usize) -> usize {
 }
 
 /// Lay out one part of the text with its matches highlighted. `offset` is
-/// the position of `part` in the whole text, which `matches` refer to.
+/// the position of `part` in the whole text, which `matches` refer to, and
+/// so do `times`: what is written in front of the text at those places
+/// (in a recording, the time at which a piece of it is said), in order.
+#[allow(clippy::too_many_arguments)]
 fn part_job(
     part: &str,
     offset: usize,
     matches: &[(usize, usize)],
     current: Option<(usize, usize)>,
+    times: &[(usize, String)],
     font: &FontId,
     color: Color32,
     palette: &Palette,
 ) -> LayoutJob {
     let normal = TextFormat::simple(font.clone(), color);
+    let time_format = TextFormat::simple(font.clone(), palette.faint);
+    // The text from `from` to `to` of the part, with the times that
+    // belong in it.
+    let mut next_time = 0;
+    let mut put = |job: &mut LayoutJob, from: usize, to: usize, format: &TextFormat| {
+        let mut at = from;
+        while let Some((place, time)) = times.get(next_time) {
+            let Some(place) = place.checked_sub(offset) else {
+                next_time += 1;
+                continue;
+            };
+            if place >= to || !part.is_char_boundary(place) {
+                break;
+            }
+            next_time += 1;
+            if place < at {
+                continue;
+            }
+            if place > at {
+                job.append(&part[at..place], 0.0, format.clone());
+            }
+            job.append(time, 0.0, time_format.clone());
+            at = place;
+        }
+        if to > at {
+            job.append(&part[at..to], 0.0, format.clone());
+        }
+    };
     let marked = TextFormat {
         background: palette.match_bg,
         ..TextFormat::simple(font.clone(), palette.match_fg)
@@ -1013,18 +1107,18 @@ fn part_job(
             continue;
         }
         if local_start > pos {
-            job.append(&part[pos..local_start], 0.0, normal.clone());
+            put(&mut job, pos, local_start, &normal);
         }
         let format = if Some((start, end)) == current {
-            current_format.clone()
+            &current_format
         } else {
-            marked.clone()
+            &marked
         };
-        job.append(&part[local_start..local_end], 0.0, format);
+        put(&mut job, local_start, local_end, format);
         pos = local_end;
     }
     if pos < part.len() {
-        job.append(&part[pos..], 0.0, normal);
+        put(&mut job, pos, part.len(), &normal);
     }
     job
 }
@@ -1075,6 +1169,7 @@ mod tests {
             8,
             &[(4, 7), (14, 18)],
             Some((14, 18)),
+            &[],
             &font,
             Color32::BLACK,
             &palette,
@@ -1082,6 +1177,81 @@ mod tests {
         assert_eq!(job.text, "three four");
         assert_eq!(job.sections.len(), 2);
         assert_eq!(job.sections[1].format.background, palette.current_match_bg);
+    }
+
+    #[test]
+    fn a_recording_is_shown_with_the_times_of_its_pieces() {
+        // Three pieces; a match at the very start of the second, and one
+        // that runs from the second into the third.
+        let text = "okay houston\nwe have a problem\nhere say again\n";
+        let times = [
+            (0, "0:01  ".to_string()),
+            (13, "0:07  ".to_string()),
+            (31, "1:02:03  ".to_string()),
+        ];
+        let palette = Palette::of(&egui::Visuals::light());
+        let font = FontId::proportional(14.0);
+        let job = part_job(
+            text,
+            0,
+            &[(13, 15), (23, 35)],
+            Some((13, 15)),
+            &times,
+            &font,
+            Color32::BLACK,
+            &palette,
+        );
+        assert_eq!(
+            job.text,
+            "0:01  okay houston\n0:07  we have a problem\n1:02:03  here say again\n"
+        );
+        let shown: Vec<(&str, Color32, Color32)> = job
+            .sections
+            .iter()
+            .map(|section| {
+                (
+                    &job.text[section.byte_range.start.0..section.byte_range.end.0],
+                    section.format.color,
+                    section.format.background,
+                )
+            })
+            .collect();
+        let clear = Color32::TRANSPARENT;
+        assert_eq!(
+            shown,
+            [
+                ("0:01  ", palette.faint, clear),
+                ("okay houston\n", Color32::BLACK, clear),
+                ("0:07  ", palette.faint, clear),
+                ("we", palette.match_fg, palette.current_match_bg),
+                (" have a ", Color32::BLACK, clear),
+                ("problem\n", palette.match_fg, palette.match_bg),
+                ("1:02:03  ", palette.faint, clear),
+                ("here", palette.match_fg, palette.match_bg),
+                (" say again\n", Color32::BLACK, clear),
+            ]
+        );
+
+        // A later part of the text has the times that are in it, and
+        // none of those before it.
+        let job = part_job(
+            &text[13..],
+            13,
+            &[(23, 35)],
+            None,
+            &times,
+            &font,
+            Color32::BLACK,
+            &palette,
+        );
+        assert_eq!(
+            job.text,
+            "0:07  we have a problem\n1:02:03  here say again\n"
+        );
+        // Text without times is laid out as it always was.
+        let job = part_job(text, 0, &[], None, &[], &font, Color32::BLACK, &palette);
+        assert_eq!(job.text, text);
+        assert_eq!(job.sections.len(), 1);
     }
 
     #[test]

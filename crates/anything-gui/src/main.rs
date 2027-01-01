@@ -12,6 +12,7 @@ mod dragout;
 mod fileclip;
 mod help;
 mod icons;
+mod models;
 mod openpage;
 mod openwith;
 mod platform;
@@ -346,6 +347,15 @@ fn main() -> ExitCode {
             Arc::new(move || program.send(Command::Quit)),
         )
     };
+    // Speech models are fetched when the settings are asked to.
+    let models = {
+        let window = desktop.clone();
+        models::Models::new(
+            Arc::new(update::fetch::Https::new()),
+            paths.models_dir(),
+            Arc::new(move || window.wake()),
+        )
+    };
     let window_state = paths.config_file.with_file_name("window.ron");
     let engine = match Engine::open(EngineOptions {
         paths,
@@ -369,8 +379,11 @@ fn main() -> ExitCode {
     };
     desktop.at_the_end({
         let (updater, endpoint, engine) = (updater.clone(), endpoint.clone(), engine.clone());
+        let models = models.clone();
         move || {
             updater.stop();
+            // What has arrived of a speech model is kept, to go on from.
+            models.cancel();
             ipc::cleanup(&endpoint);
             engine.shutdown();
         }
@@ -392,7 +405,7 @@ fn main() -> ExitCode {
             ..Default::default()
         }),
     };
-    let result = run(&desktop, &engine, &updater, window_state, first);
+    let result = run(&desktop, &engine, &updater, &models, window_state, first);
 
     dragout::shutdown();
     desktop.stop();
@@ -417,6 +430,7 @@ fn run(
     desktop: &Desktop,
     engine: &Arc<Engine>,
     updater: &update::Updater,
+    models: &models::Models,
     window_state: PathBuf,
     first: Option<app::Start>,
 ) -> Result<(), String> {
@@ -505,6 +519,7 @@ fn run(
             (matches!(renderer, eframe::Renderer::Wgpu) && !start.hidden).then(|| memory.trial());
         let (app_engine, app_desktop, app_start) = (engine.clone(), desktop.clone(), start.clone());
         let (app_updater, app_trial) = (updater.clone(), trial.clone());
+        let app_models = models.clone();
         let result = eframe::run_native(
             "Anything",
             options,
@@ -526,6 +541,7 @@ fn run(
                     app_engine,
                     app_desktop,
                     app_updater,
+                    app_models,
                     app_start,
                 )))
             }),

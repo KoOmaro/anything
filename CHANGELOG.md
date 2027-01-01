@@ -1,5 +1,52 @@
 # What changed
 
+## Unreleased
+
+- **Recordings have their place in the window.** What is said in
+  recordings could be searched since 0.14.0, and had to be switched on
+  from the command line. Now **Settings › Indexing** has a section for it:
+  - **Listen to what is said in recordings** switches it on and off, with
+    the language and the number of minutes of a recording that are
+    listened to.
+  - **A speech model is fetched for you.** The settings offer four that
+    were tried with Anything — Parakeet v3, Whisper base, small and large
+    v3 turbo — and say of each what it is good for and how large it is.
+    **Download** fetches one from
+    [huggingface.co/handy-computer](https://huggingface.co/handy-computer);
+    it is used only if it is the very file that Anything expects (by its
+    SHA-256 checksum), and a download that was interrupted continues where
+    it stopped. This is the second and last thing Anything uses the
+    network for, and it happens only when you press the button. A model
+    of your own is chosen with **Another file…**.
+  - **The status bar** says which recording is being listened to, how far
+    it is and how many are left; and, where recordings wait for a model,
+    that they do, with a click to the settings.
+- **A recording is found with the time at which it is said.** The result
+  shows `12:40` in front of the sentence; the preview shows everything
+  that was heard, sentence by sentence with the time of each, and the
+  time of the match it is at. `anything-cli search` prints the time where
+  it prints the line number for other files, and `--json` has it as
+  `seconds`; `anything-cli extract --times` prints a line for every
+  sentence. Recordings that 0.14.0 listened to are listened to once more
+  for this, in the background as before; until each has had its turn it
+  is found the way it was.
+- **Listen again.** Another model or language applies to what is listened
+  to from then on. The settings now offer to go through the recordings
+  that were listened to before as well, and so does
+  `anything-cli audio on --again`.
+- The preview says of a recording why nothing is shown: that it waits to
+  be listened to, that nothing said was made out in it, or that it is
+  kept online.
+- A speech model in the `models` folder is remembered by its file name,
+  so an index that is [carried on its
+  drive](https://github.com/prash-p/anything#on-a-removable-drive) finds
+  its model under any drive letter.
+- `anything-cli audio on` and `off`, refused because the window keeps the
+  index, now say where to switch it instead of talking about folders.
+- For programs that are built on `anything-core`: `Snippet::seconds`,
+  `Preview::times`, `Engine::hear_again`, `speech::models` (the models on
+  offer and on the computer) and `speech::engine_problem`.
+
 ## 0.14.0
 
 - **What is said in recordings can be searched**

@@ -68,6 +68,27 @@ pub trait Source: Send + Sync {
         cancel: &AtomicBool,
         piece: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
     ) -> Result<(), FetchError>;
+
+    /// The rest of a file of exactly `size` bytes of which the first
+    /// `from` are there already: for a large download that was
+    /// interrupted. A server that does not send parts of files sends all
+    /// of it; `restart` is then called before the first piece, and what
+    /// was there is to be thrown away.
+    fn resume(
+        &self,
+        url: &str,
+        size: u64,
+        from: u64,
+        cancel: &AtomicBool,
+        restart: &mut dyn FnMut() -> std::io::Result<()>,
+        piece: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> Result<(), FetchError> {
+        // A source that knows nothing of parts sends the whole file.
+        if from > 0 {
+            restart().map_err(|e| FetchError::Disk(e.to_string()))?;
+        }
+        self.download(url, size, cancel, piece)
+    }
 }
 
 /// The network.
@@ -178,10 +199,36 @@ impl Source for Https {
         cancel: &AtomicBool,
         piece: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
     ) -> Result<(), FetchError> {
+        self.resume(url, size, 0, cancel, &mut || Ok(()), piece)
+    }
+
+    fn resume(
+        &self,
+        url: &str,
+        size: u64,
+        from: u64,
+        cancel: &AtomicBool,
+        restart: &mut dyn FnMut() -> std::io::Result<()>,
+        piece: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> Result<(), FetchError> {
         if !self.allowed(url) {
             return Err(FetchError::Refused);
         }
-        let response = self.agent.get(url).call().map_err(failure)?;
+        if from >= size {
+            return Err(FetchError::Size);
+        }
+        let mut request = self.agent.get(url);
+        if from > 0 {
+            request = request.header("Range", format!("bytes={from}-"));
+        }
+        let response = request.call().map_err(failure)?;
+        // 206: the part that was asked for. Anything else that is not an
+        // error is the whole file.
+        let partial = from > 0 && response.status().as_u16() == 206;
+        if from > 0 && !partial {
+            restart().map_err(|e| FetchError::Disk(e.to_string()))?;
+        }
+        let size = if partial { size - from } else { size };
         if response
             .body()
             .content_length()
@@ -231,8 +278,10 @@ pub mod testing {
     /// What the server answers for a path.
     #[derive(Clone)]
     pub enum Answer {
-        /// The file.
+        /// The file, or the rest of it from where the request says.
         File(Vec<u8>),
+        /// The file, whole, whatever part of it is asked for.
+        Whole(Vec<u8>),
         /// The file, without saying how long it is.
         Unsized(Vec<u8>),
         /// A header that promises `0` bytes and then these.
@@ -329,6 +378,14 @@ pub mod testing {
             return Ok(());
         }
         requests.lock().unwrap().push(path.clone());
+        // "range: bytes=1000-": from there to the end.
+        let from: Option<usize> = seen.iter().find_map(|header| {
+            header
+                .strip_prefix("range: bytes=")?
+                .strip_suffix('-')?
+                .parse()
+                .ok()
+        });
         *headers.lock().unwrap() = seen;
         let answer = answers.lock().unwrap().get(&path).cloned();
         let head = |status: &str, more: &str| {
@@ -345,7 +402,28 @@ pub mod testing {
                 )
                 .as_bytes(),
             ),
-            Some(Answer::File(body)) => {
+            Some(Answer::File(body)) => match from {
+                Some(from) if from >= body.len() => stream.write_all(
+                    head("416 Range Not Satisfiable", "Content-Length: 0\r\n").as_bytes(),
+                ),
+                Some(from) => {
+                    let more = format!(
+                        "Content-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\n",
+                        body.len() - from,
+                        body.len() - 1,
+                        body.len()
+                    );
+                    stream.write_all(head("206 Partial Content", &more).as_bytes())?;
+                    stream.write_all(&body[from..])
+                }
+                None => {
+                    stream.write_all(
+                        head("200 OK", &format!("Content-Length: {}\r\n", body.len())).as_bytes(),
+                    )?;
+                    stream.write_all(&body)
+                }
+            },
+            Some(Answer::Whole(body)) => {
                 stream.write_all(
                     head("200 OK", &format!("Content-Length: {}\r\n", body.len())).as_bytes(),
                 )?;
@@ -386,6 +464,10 @@ pub mod testing {
         /// Called between the pieces of a download.
         #[allow(clippy::type_complexity)]
         pub between: Mutex<Option<Box<dyn Fn() + Send>>>,
+        /// Send files whole, whatever part of them is asked for.
+        pub whole_only: AtomicBool,
+        /// Where each download was asked to begin.
+        pub begun_at: Mutex<Vec<u64>>,
     }
 
     impl Shelf {
@@ -430,10 +512,29 @@ pub mod testing {
             cancel: &AtomicBool,
             piece: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
         ) -> Result<(), FetchError> {
+            self.resume(url, size, 0, cancel, &mut || Ok(()), piece)
+        }
+
+        fn resume(
+            &self,
+            url: &str,
+            size: u64,
+            from: u64,
+            cancel: &AtomicBool,
+            restart: &mut dyn FnMut() -> std::io::Result<()>,
+            piece: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+        ) -> Result<(), FetchError> {
+            self.begun_at.lock().unwrap().push(from);
             let data = self.find(url)?;
-            if data.len() as u64 != size {
+            if data.len() as u64 != size || from >= size {
                 return Err(FetchError::Size);
             }
+            let data = if from > 0 && self.whole_only.load(Ordering::Relaxed) {
+                restart().map_err(|e| FetchError::Disk(e.to_string()))?;
+                &data[..]
+            } else {
+                &data[from as usize..]
+            };
             for part in data.chunks(data.len().div_ceil(4).max(1)) {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(FetchError::Cancelled);
@@ -647,6 +748,72 @@ mod tests {
             collect(&source, &server.url("/nothing"), size),
             Err(FetchError::NotFound)
         );
+    }
+
+    #[test]
+    fn an_interrupted_download_is_taken_up_where_it_stopped() {
+        let server = Server::start();
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 241) as u8).collect();
+        server.put("/file", Answer::File(data.clone()));
+        server.put("/whole", Answer::Whole(data.clone()));
+        server.put("/moved", Answer::Redirect("/file".to_string()));
+        let source = Https::also_this_computer();
+        let size = data.len() as u64;
+        let rest = |path: &str, from: u64| -> Result<(Vec<u8>, bool), FetchError> {
+            let (mut got, mut restarted) = (Vec::new(), false);
+            source.resume(
+                &server.url(path),
+                size,
+                from,
+                &AtomicBool::new(false),
+                &mut || {
+                    restarted = true;
+                    Ok(())
+                },
+                &mut |piece| {
+                    got.extend_from_slice(piece);
+                    Ok(())
+                },
+            )?;
+            Ok((got, restarted))
+        };
+        // The rest, and nothing but the rest; also where the file moved.
+        assert_eq!(
+            rest("/file", 100_000).unwrap(),
+            (data[100_000..].to_vec(), false)
+        );
+        assert!(server
+            .headers
+            .lock()
+            .unwrap()
+            .contains(&"range: bytes=100000-".to_string()));
+        assert_eq!(
+            rest("/moved", 299_999).unwrap(),
+            (data[299_999..].to_vec(), false)
+        );
+        // From the beginning, no part is asked for.
+        assert_eq!(rest("/file", 0).unwrap(), (data.clone(), false));
+        assert!(!server
+            .headers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|header| header.starts_with("range:")));
+        // A server that sends the whole file says so before it does.
+        assert_eq!(rest("/whole", 100_000).unwrap(), (data.clone(), true));
+        // Nothing is left to fetch of a file that is there.
+        assert_eq!(rest("/file", size), Err(FetchError::Size));
+        assert_eq!(rest("/file", size + 5), Err(FetchError::Size));
+        // The rest has to have the size that is missing.
+        let wrong = source.resume(
+            &server.url("/file"),
+            size + 10,
+            100_000,
+            &AtomicBool::new(false),
+            &mut || Ok(()),
+            &mut |_| Ok(()),
+        );
+        assert_eq!(wrong, Err(FetchError::Size));
     }
 
     #[test]

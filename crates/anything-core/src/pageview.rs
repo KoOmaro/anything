@@ -862,6 +862,7 @@ mod tests {
             highlights,
             truncated: false,
             page_starts: vec![first.len() + 1],
+            times: Vec::new(),
         }
     }
 

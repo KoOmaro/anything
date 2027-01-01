@@ -10,6 +10,7 @@ use anything_core::content::ContentPlan;
 use anything_core::engine::Engine;
 use anything_core::filetypes::extension_of;
 use anything_core::search::{highlight_name, Hit, SearchRequest, SearchResults, SortKey};
+use anything_core::speech::clock;
 use anything_core::table::{split_path, EntryInfo};
 use anything_core::text::format_size;
 use anything_core::textmatch::Snippet;
@@ -718,8 +719,27 @@ impl ResultsView {
                                 plain_job(&info.modified_text, &small_font, palette.dim),
                             );
                         }
-                        if let Some(origin) = snippet_at {
+                        if let Some(mut origin) = snippet_at {
+                            let text_color = ui.visuals().text_color();
                             if let Some(snippet) = self.snippet(hit.id) {
+                                let wide = Rect::from_x_y_ranges(
+                                    origin.x..=full_right.max(origin.x + 40.0),
+                                    ui.clip_rect().y_range(),
+                                );
+                                let mut painter =
+                                    egui::Painter::new(ui.ctx().clone(), ui.layer_id(), wide);
+                                painter.set_opacity(ui.opacity());
+                                // In a recording: where it is said.
+                                if let Some(seconds) = snippet.seconds {
+                                    let at = painter.layout_no_wrap(
+                                        clock(u64::from(seconds) * 1000),
+                                        small_font.clone(),
+                                        text_color,
+                                    );
+                                    let width = at.size().x;
+                                    painter.galley(origin, at, text_color);
+                                    origin.x += width + 7.0;
+                                }
                                 let mut job = highlighted_job(
                                     &snippet.text,
                                     &snippet.highlights,
@@ -727,15 +747,9 @@ impl ResultsView {
                                     palette.dim,
                                     palette,
                                 );
-                                let wide = Rect::from_x_y_ranges(
-                                    origin.x..=full_right.max(origin.x + 40.0),
-                                    ui.clip_rect().y_range(),
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                    (wide.right() - origin.x).max(0.0),
                                 );
-                                job.wrap =
-                                    egui::text::TextWrapping::truncate_at_width(wide.width());
-                                let mut painter =
-                                    egui::Painter::new(ui.ctx().clone(), ui.layer_id(), wide);
-                                painter.set_opacity(ui.opacity());
                                 let galley = painter.layout_job(job);
                                 painter.galley(origin, galley, palette.dim);
                             }

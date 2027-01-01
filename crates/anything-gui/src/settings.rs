@@ -9,6 +9,7 @@ use anything_core::engine::{Engine, Status};
 use anything_core::filters::{self, Filter};
 use anything_core::ntfs::FileTableUse;
 use anything_core::ocr::{self, Recognizer};
+use anything_core::speech::{self, models as speech_models};
 use anything_core::text::{format_count, format_size};
 use eframe::egui::{self, RichText, Ui};
 
@@ -16,6 +17,7 @@ use crate::app::UiState;
 use crate::desktop::hotkey::Hotkey;
 use crate::desktop::{Desktop, HotkeyState, Prefs};
 use crate::icons::{self, Symbol};
+use crate::models::Models;
 use crate::platform;
 use crate::results::format_time;
 use crate::theme::{Palette, ThemeChoice};
@@ -35,6 +37,22 @@ impl FolderPicker {
     /// Ask for a folder in a dialog called `title`, which opens on the
     /// folder `start` if one is given.
     pub fn open(&mut self, ctx: &egui::Context, title: &'static str, start: Option<String>) {
+        self.ask(ctx, title, start, platform::pick_folder);
+    }
+
+    /// Ask for a speech model, a file, in a dialog called `title`, which
+    /// opens on the folder `start` if one is given.
+    pub fn open_model(&mut self, ctx: &egui::Context, title: &'static str, start: Option<String>) {
+        self.ask(ctx, title, start, platform::pick_model);
+    }
+
+    fn ask(
+        &mut self,
+        ctx: &egui::Context,
+        title: &'static str,
+        start: Option<String>,
+        pick: fn(&str, Option<&str>) -> Option<String>,
+    ) {
         if self.pending.is_some() {
             return;
         }
@@ -43,7 +61,7 @@ impl FolderPicker {
         let spawned = std::thread::Builder::new()
             .name("folder-dialog".into())
             .spawn(move || {
-                let _ = tx.send(platform::pick_folder(title, start.as_deref()));
+                let _ = tx.send(pick(title, start.as_deref()));
                 ctx.request_repaint();
             });
         if spawned.is_ok() {
@@ -135,6 +153,8 @@ pub struct Program<'a> {
     pub engine: &'a Arc<Engine>,
     pub desktop: &'a Desktop,
     pub updater: &'a Updater,
+    /// Fetches speech models.
+    pub models: &'a Models,
     /// How many recent searches are remembered.
     pub recent_searches: usize,
 }
@@ -183,6 +203,17 @@ pub struct SettingsDialog {
     /// Put the keyboard into the name of the last filter: it was just
     /// added.
     name_new_filter: bool,
+    /// The dialog for a speech model that is a file of the user's own.
+    model_picker: FolderPicker,
+    /// The speech models on this computer; looked for when they are first
+    /// shown, and again when there may be another.
+    speech_models: Option<Vec<speech_models::Installed>>,
+    /// Why this program cannot listen to anything, if it cannot; found
+    /// out when the Indexing page is first shown.
+    speech_engine: Option<Option<String>>,
+    /// When the settings are saved: go through the recordings that were
+    /// listened to before as well.
+    hear_again: bool,
 }
 
 impl SettingsDialog {
@@ -211,6 +242,19 @@ impl SettingsDialog {
             filters: Vec::new(),
             saved_filters: None,
             name_new_filter: false,
+            model_picker: FolderPicker::default(),
+            speech_models: None,
+            speech_engine: None,
+            hear_again: false,
+        }
+    }
+
+    /// A speech model that was asked for in the dialog has arrived: it is
+    /// the one to listen with.
+    pub fn model_arrived(&mut self, model: &speech_models::Offered) {
+        if self.open {
+            self.draft.speech_model = model.file.to_string();
+            self.speech_models = None;
         }
     }
 
@@ -267,6 +311,9 @@ impl SettingsDialog {
         self.used = None;
         self.filters = filters::load(&engine.paths().filters_file());
         self.name_new_filter = false;
+        self.speech_models = None;
+        self.speech_engine = None;
+        self.hear_again = false;
     }
 
     /// Open on the filters.
@@ -382,6 +429,11 @@ impl SettingsDialog {
         if let Some(path) = self.exclude_picker.poll() {
             self.exclude_folder(&path);
         }
+        if let Some(path) = self.model_picker.poll() {
+            self.draft.speech_model =
+                speech_models::name_for(std::path::Path::new(&path), engine.paths());
+            self.speech_models = None;
+        }
         // Before the dialog sees the keys: the shortcut being recorded may
         // well be Escape-like to it.
         let was_recording = self.recording;
@@ -452,6 +504,8 @@ impl SettingsDialog {
                                 self.online_section(ui, status, palette);
                                 ui.add_space(12.0);
                                 self.scans_section(ui, status, palette);
+                                ui.add_space(12.0);
+                                self.recordings_section(ui, ctx, program, status, palette);
                                 ui.add_space(12.0);
                                 self.exclusions_section(ui, palette);
                             });
@@ -528,6 +582,9 @@ impl SettingsDialog {
                                     .collect();
                                 match engine.set_config(self.draft.clone()) {
                                     Ok(()) => {
+                                        if std::mem::take(&mut self.hear_again) {
+                                            engine.hear_again();
+                                        }
                                         saved = true;
                                         close = true;
                                     }
@@ -549,12 +606,18 @@ impl SettingsDialog {
         }
         // A key that was recorded as the shortcut, or that ended the
         // recording, is not also a key for the dialog.
-        let choosing = self.picker.is_open() || self.exclude_picker.is_open();
+        let choosing =
+            self.picker.is_open() || self.exclude_picker.is_open() || self.model_picker.is_open();
         let dismissed = response.should_close() && !choosing && !was_recording;
         if close || dismissed {
             self.restore(ctx, desktop, updater, state);
             self.open = false;
             self.recording = false;
+            // A download that failed has been read about, on the page
+            // that tells of it.
+            if self.page == Page::Indexing {
+                program.models.dismiss_failure();
+            }
         }
         saved
     }
@@ -1273,6 +1336,479 @@ impl SettingsDialog {
             ));
         }
         ui.label(small_note(&line, palette.dim));
+    }
+}
+
+const CHOOSE_MODEL: &str = "Choose a speech model";
+const LISTEN_HINT: &str = "Voice memos, recorded meetings, lectures, podcasts: a speech model on \
+     this computer listens to each recording once and writes down what is said, and the \
+     recording is then found by those words, with the time at which they are said. Nothing \
+     leaves the computer.\n\n\
+     Listening is the slowest thing Anything does: an hour of speech takes minutes at \
+     best. So it happens in the background, one recording at a time and the newest first, \
+     when nothing else is to be indexed. Music and noise are passed over.\n\n\
+     MP3, M4A and AAC, WAV, FLAC, Ogg and Opus files are listened to.";
+const HEAR_AGAIN_HINT: &str = "Another model or language, or more minutes, otherwise apply to \
+     the recordings that are listened to from now on. With this, those that were listened \
+     to before are gone through again as well when the settings are saved, the newest \
+     first. Until a recording has had its turn it is found by what was heard in it \
+     before, and what this model has heard already is not listened to again.";
+
+/// `seconds` of speech, for people: "3 h 20 min", "12 min", "40 s".
+fn speech_time(seconds: u64) -> String {
+    match seconds {
+        0..=59 => format!("{seconds} s"),
+        60..=3599 => format!("{} min", seconds / 60),
+        _ => format!("{} h {} min", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
+impl SettingsDialog {
+    /// What is said in recordings.
+    fn recordings_section(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        program: &Program,
+        status: &Status,
+        palette: &Palette,
+    ) {
+        section_title(ui, "Recordings");
+        let paths = program.engine.paths();
+        let contents = self.draft.index_contents;
+        let engine_problem = self
+            .speech_engine
+            .get_or_insert_with(speech::engine_problem)
+            .clone();
+        ui.add_enabled_ui(contents && engine_problem.is_none(), |ui| {
+            ui.checkbox(
+                &mut self.draft.speech,
+                "Listen to what is said in recordings",
+            )
+            .on_hover_text(LISTEN_HINT);
+        });
+        if let Some(problem) = engine_problem {
+            // Nothing to be done about it here.
+            let mut said = problem;
+            if let Some(first) = said.get(..1) {
+                said = first.to_uppercase() + &said[1..];
+            }
+            ui.label(small_note(&format!("{said}."), palette.faint));
+            return;
+        }
+        let saved = program.engine.config();
+        if !(contents && self.draft.speech) {
+            if saved.hears_recordings() && status.speech.heard > 0 {
+                ui.label(small_note(
+                    &format!(
+                        "{} recordings are found by what is said in them. Switched off, they \
+                         are found by name only; what was heard is remembered.",
+                        format_count(status.speech.heard as u64)
+                    ),
+                    palette.faint,
+                ));
+            } else {
+                ui.label(small_note(
+                    "Voice memos, meetings, lectures and podcasts are then found by the \
+                     words that are said in them. A speech model on this computer listens \
+                     to them; Anything fetches one for you.",
+                    palette.faint,
+                ));
+            }
+            return;
+        }
+
+        // The model.
+        let models = self
+            .speech_models
+            .get_or_insert_with(|| speech_models::installed(&self.draft, paths))
+            .clone();
+        let chosen = speech_models::chosen_among(&self.draft, paths, &models);
+        let chosen_model = chosen
+            .as_ref()
+            .and_then(|path| models.iter().find(|model| &model.path == path));
+        let mut choose: Option<std::path::PathBuf> = None;
+        let mut browse = false;
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label("Speech model");
+            let selected = match (chosen_model, &chosen) {
+                (Some(model), _) => model.name.clone(),
+                (None, Some(_)) => "Not there".to_string(),
+                (None, None) if models.is_empty() => "None yet".to_string(),
+                (None, None) => "Choose one".to_string(),
+            };
+            egui::ComboBox::from_id_salt("speech-model")
+                .selected_text(selected)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for model in &models {
+                        let label = format!("{}  \u{B7}  {}", model.name, format_size(model.size));
+                        let mut response =
+                            ui.selectable_label(chosen.as_ref() == Some(&model.path), label);
+                        if let Some(offered) = model.offered {
+                            response = response.on_hover_text(offered.about);
+                        } else {
+                            response = response.on_hover_text(model.path.display().to_string());
+                        }
+                        if response.clicked() {
+                            choose = Some(model.path.clone());
+                        }
+                    }
+                    if !models.is_empty() {
+                        ui.separator();
+                    }
+                    if ui
+                        .selectable_label(false, "Another file\u{2026}")
+                        .on_hover_text(
+                            "A speech model of your own: a GGUF file for transcribe.cpp \
+                             (Whisper, Parakeet and others).",
+                        )
+                        .clicked()
+                    {
+                        browse = true;
+                    }
+                });
+        });
+        if let Some(path) = choose {
+            self.draft.speech_model = speech_models::name_for(&path, paths);
+        }
+        if browse {
+            self.model_picker.open_model(
+                ctx,
+                CHOOSE_MODEL,
+                chosen
+                    .as_ref()
+                    .and_then(|path| path.parent())
+                    .and_then(|dir| dir.to_str())
+                    .map(str::to_string),
+            );
+        }
+        match (chosen_model, &chosen) {
+            (Some(model), _) => {
+                if let Some(offered) = model.offered {
+                    ui.label(small_note(
+                        &format!("{}  {}.", offered.about, {
+                            let mut languages = offered.languages.to_string();
+                            if let Some(first) = languages.get(..1) {
+                                languages = first.to_uppercase() + &languages[1..];
+                            }
+                            languages
+                        }),
+                        palette.dim,
+                    ));
+                }
+            }
+            (None, Some(path)) => {
+                ui.label(small_note(
+                    &format!("The speech model {} is not there.", path.display()),
+                    palette.warning,
+                ));
+            }
+            (None, None) if !models.is_empty() => {
+                ui.label(small_note(
+                    "There are several speech models: choose the one to listen with.",
+                    palette.warning,
+                ));
+            }
+            (None, None) => {}
+        }
+
+        // The models to be had.
+        let fetch = program.models.view();
+        let missing: Vec<&'static speech_models::Offered> = speech_models::OFFERED
+            .iter()
+            .filter(|offered| !models.iter().any(|model| model.offered == Some(*offered)))
+            .collect();
+        if !missing.is_empty() {
+            ui.add_space(4.0);
+            let fetching = fetch.fetching.is_some();
+            let mut offer = |ui: &mut Ui| {
+                for offered in &missing {
+                    ui.add_space(3.0);
+                    let on_its_way = fetch
+                        .fetching
+                        .as_ref()
+                        .filter(|fetching| fetching.model == *offered);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(offered.name).strong());
+                        ui.label(small_note(
+                            &format!(
+                                "{}  \u{B7}  {}",
+                                offered.languages,
+                                format_size(offered.size)
+                            ),
+                            palette.dim,
+                        ));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if on_its_way.is_some() {
+                                if ui.button("Cancel").clicked() {
+                                    program.models.cancel();
+                                }
+                            } else {
+                                let begun = program.models.begun(offered);
+                                let label = if begun > 0 { "Continue" } else { "Download" };
+                                let button = ui
+                                    .add_enabled(!fetching, egui::Button::new(label))
+                                    .on_hover_text(format!(
+                                        "Fetches {} ({}) from huggingface.co. Listening with \
+                                         it takes about {} of memory.\n\nMade by {}.",
+                                        offered.file,
+                                        format_size(offered.size),
+                                        format_size(u64::from(offered.memory_mb) << 20),
+                                        offered.credit
+                                    ));
+                                if button.clicked() {
+                                    program.models.fetch(offered);
+                                }
+                            }
+                        });
+                    });
+                    match on_its_way {
+                        Some(fetching) => {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::ProgressBar::new(
+                                        fetching.received as f32 / offered.size.max(1) as f32,
+                                    )
+                                    .desired_width(220.0)
+                                    .desired_height(8.0),
+                                );
+                                ui.label(small_note(
+                                    &format!(
+                                        "{} of {}",
+                                        format_size(fetching.received),
+                                        format_size(offered.size)
+                                    ),
+                                    palette.dim,
+                                ));
+                            });
+                        }
+                        None => {
+                            ui.label(small_note(offered.about, palette.dim));
+                        }
+                    }
+                }
+                ui.add_space(3.0);
+                ui.label(small_note(
+                    "A model is fetched from huggingface.co when you ask for it here, and \
+                     used only if it is the very file that Anything expects. A model of \
+                     your own can be put into the same folder.",
+                    palette.faint,
+                ));
+                ui.horizontal(|ui| {
+                    let folder = program.models.dir().to_path_buf();
+                    if ui
+                        .link(small_note("Show the models folder", palette.dim))
+                        .on_hover_text(folder.display().to_string())
+                        .clicked()
+                    {
+                        let _ = std::fs::create_dir_all(&folder);
+                        if let Err(e) = platform::open_path(&folder.to_string_lossy()) {
+                            log::warn!("{e}");
+                        }
+                    }
+                    ui.label(small_note("\u{B7}", palette.faint));
+                    if ui
+                        .link(small_note("Look again", palette.dim))
+                        .on_hover_text("Look for speech models in the folder again.")
+                        .clicked()
+                    {
+                        self.speech_models = None;
+                    }
+                });
+            };
+            if models.is_empty() {
+                ui.label(small_note(
+                    "Listening takes a speech model, which is too large to be part of the \
+                     program. Anything fetches one of these for you:",
+                    palette.dim,
+                ));
+                offer(ui);
+            } else {
+                egui::CollapsingHeader::new(small_note("More speech models", palette.dim))
+                    .id_salt("more-speech-models")
+                    .default_open(fetching)
+                    .show(ui, offer);
+            }
+            ui.add_space(4.0);
+        }
+        // A download that did not arrive: said here, whatever is folded
+        // away above, until the settings are closed.
+        if let Some((model, why)) = &fetch.failed {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let kept = if program.models.begun(model) > 0 {
+                    " What has arrived is kept."
+                } else {
+                    ""
+                };
+                ui.label(small_note(
+                    &format!("{} could not be fetched: {why}.{kept}", model.name),
+                    palette.warning,
+                ));
+                if ui.link(small_note("Try again", palette.dim)).clicked() {
+                    program.models.fetch(model);
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        // The language.
+        let takes_language = chosen_model
+            .and_then(|model| model.offered)
+            .is_none_or(|offered| offered.takes_language);
+        ui.add_enabled_ui(takes_language, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Language");
+                let current = self.draft.speech_language.clone();
+                let selected = if !takes_language || current.is_empty() {
+                    "Automatic".to_string()
+                } else {
+                    ocr::language_name(&current)
+                };
+                egui::ComboBox::from_id_salt("speech-language")
+                    .selected_text(selected)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(current.is_empty(), "Automatic")
+                            .on_hover_text(
+                                "The model works out the language of every piece it \
+                                 listens to.",
+                            )
+                            .clicked()
+                        {
+                            self.draft.speech_language.clear();
+                        }
+                        ui.separator();
+                        let mut languages: Vec<(String, &str)> = speech_models::LANGUAGES
+                            .iter()
+                            .map(|code| (ocr::language_name(code), *code))
+                            .collect();
+                        // One that was named on the command line.
+                        if !current.is_empty() && !speech_models::LANGUAGES.contains(&&*current) {
+                            languages.push((ocr::language_name(&current), &current));
+                        }
+                        languages.sort();
+                        for (name, code) in languages {
+                            if ui.selectable_label(current == code, name).clicked() {
+                                self.draft.speech_language = code.to_string();
+                            }
+                        }
+                    });
+            })
+            .response
+            .on_disabled_hover_text("This model works out the language by itself.");
+        });
+        if takes_language {
+            ui.label(small_note(
+                "Naming the language helps where all recordings are in one language; \
+                 Automatic suits a mixture.",
+                palette.faint,
+            ));
+        }
+
+        // How much of a recording.
+        ui.horizontal(|ui| {
+            ui.label("Listen to at most");
+            ui.add(
+                egui::DragValue::new(&mut self.draft.speech_max_minutes)
+                    .range(0..=100_000)
+                    .custom_formatter(|n, _| {
+                        if n == 0.0 {
+                            "all".to_string()
+                        } else {
+                            format!("{n:.0}")
+                        }
+                    })
+                    .custom_parser(|text| {
+                        let text = text.trim();
+                        if text.eq_ignore_ascii_case("all") {
+                            Some(0.0)
+                        } else {
+                            text.parse().ok()
+                        }
+                    }),
+            )
+            .on_hover_text("0 listens to all of every recording, however long it is.");
+            ui.label("minutes of a recording");
+        });
+
+        // What was listened to before.
+        let before = status.speech.heard + status.speech.speechless;
+        if saved.hears_recordings() && before > 0 {
+            let changed = saved.speech_model != self.draft.speech_model
+                || saved.speech_language != self.draft.speech_language
+                || saved.speech_max_minutes != self.draft.speech_max_minutes;
+            ui.checkbox(
+                &mut self.hear_again,
+                format!(
+                    "Listen again to the {} recordings that were listened to before",
+                    format_count(before as u64)
+                ),
+            )
+            .on_hover_text(HEAR_AGAIN_HINT);
+            if changed && !self.hear_again {
+                ui.label(small_note(
+                    "What was changed here applies to recordings that are listened to from \
+                     now on, unless this is ticked.",
+                    palette.faint,
+                ));
+            }
+        }
+
+        // How it is going, as the settings were saved.
+        if !saved.hears_recordings() {
+            return;
+        }
+        ui.add_space(2.0);
+        let heard = &status.speech;
+        let mut line = match &heard.listener {
+            Some(listener) => format!("Listened to with {listener}"),
+            None => "Nothing listens at the moment".to_string(),
+        };
+        if heard.waiting > 0 {
+            line.push_str(&format!(
+                "  \u{B7}  {} waiting",
+                format_count(heard.waiting as u64)
+            ));
+        }
+        if heard.heard > 0 {
+            line.push_str(&format!(
+                "  \u{B7}  {} found by what is said",
+                format_count(heard.heard as u64)
+            ));
+        }
+        if heard.speechless > 0 {
+            line.push_str(&format!(
+                "  \u{B7}  {} without speech",
+                format_count(heard.speechless as u64)
+            ));
+        }
+        if heard.seconds_heard > 0 {
+            line.push_str(&format!(
+                "  \u{B7}  {} of speech heard since Anything started",
+                speech_time(heard.seconds_heard)
+            ));
+        }
+        ui.label(small_note(&line, palette.dim));
+        if heard.online > 0 {
+            ui.label(small_note(
+                &format!(
+                    "{} recordings are kept online: they are not fetched to be listened to.",
+                    format_count(heard.online as u64)
+                ),
+                palette.faint,
+            ));
+        }
+        if let (None, Some(problem)) = (&heard.listener, &heard.problem) {
+            let mut said = problem.clone();
+            if let Some(first) = said.get(..1) {
+                said = first.to_uppercase() + &said[1..];
+            }
+            ui.label(small_note(&format!("{said}."), palette.warning));
+        }
     }
 }
 

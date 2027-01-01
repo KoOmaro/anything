@@ -88,8 +88,9 @@ PowerPoint, OpenDocument, RTF, e-books, web pages, plain text and source code
   your own, such as "only `mp4` and `mkv`" or "only what is in
   `/mnt/video`".
 - **Private.** Everything stays on your computer, what it remembers about
-  your searches included. The one thing Anything ever asks the network is
-  which version is the newest, and that can be switched off.
+  your searches included. Anything asks the network which version is the
+  newest, which can be switched off, and fetches a speech model when you
+  press Download for one; that is all it ever does there.
 - **Keeps itself current.** It says when there is a new version, and one
   click installs it.
 - **Small.** Two self-contained programs, no runtime to install, no services.
@@ -792,6 +793,9 @@ The settings have four pages: **Folders**, **Indexing**, **Filters** and
 - **Read the text in scanned documents**, **Read pictures as well**,
   **Languages** and **Read at most … scanned pages of a document** — see
   [Scanned documents and pictures](#scanned-documents-and-pictures).
+- **Listen to what is said in recordings**, the **Speech model**, the
+  **Language** and **Listen to at most … minutes of a recording** — off by
+  default; see [Recordings](#recordings).
 - **Skip files and folders matching** — one pattern per line. A plain name
   such as `node_modules` or `*.tmp` matches anywhere; a pattern with a path
   separator such as `build/output` matches that path. For one particular
@@ -876,8 +880,9 @@ What the request gives away is what any request does — the address of your
 computer, to GitHub — and which version of Anything is asking
 (`User-Agent: anything/<version>`). No identifier, no cookie, nothing about
 your files. Untick **Look for new versions** on the **General** page of the
-settings and Anything never uses the network at all; **Look now** on the
-same page asks once, when you want it to.
+settings and Anything never uses the network by itself; **Look now** on the
+same page asks once, when you want it to. The only other thing it fetches
+is a [speech model](#recordings), when you press **Download** for one.
 
 ## What is indexed
 
@@ -965,32 +970,46 @@ Like everything else, text recognition happens on your computer only.
 A voice memo, a recorded meeting, an interview, a lecture, a podcast: what
 is said in them can be searched like any other text. A speech model on
 your computer listens to each recording once and writes down what it
-hears. This is new, off until you ask for it, and for now switched on
-from the command line.
-
-```sh
-anything-cli audio on --model ~/Downloads/whisper-base-Q8_0.gguf
-anything-cli audio                 # what is being done about recordings
-anything-cli audio off
-```
+hears. This is off until you ask for it: tick **Listen to what is said in
+recordings** under **Settings › Indexing**.
 
 - **It takes a speech model.** Anything listens with
   [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), which
   is part of the program, and a model in its format (one `.gguf` file),
-  which is not: models are tens to hundreds of megabytes, and which one
-  suits depends on your languages and your computer. Whisper *base* (about
-  85 MB) is a reasonable start for many languages; Whisper *small* and
-  Parakeet hear more exactly and take longer. Ready-made files are at
-  [huggingface.co/handy-computer](https://huggingface.co/handy-computer).
-  Name the file with `--model`, or put it into the `models` folder
-  [next to the index](#where-things-are-kept), where a single model is
-  found by itself.
+  which is not: models are some hundred megabytes. The settings offer
+  these, and **Download** fetches one:
+
+  | Model | Size | Languages | |
+  | --- | --- | --- | --- |
+  | Parakeet v3 | 463 MB | 25 European languages, English among them | Accurate and quick: the one to take if your languages are among its own. Works out the language by itself. |
+  | Whisper base | 81 MB | about 100 | Small and quick, for clear speech; it mishears more than the others. |
+  | Whisper small | 257 MB | about 100 | Usually hears more exactly than Whisper base, and takes about four times as long. |
+  | Whisper large v3 turbo | 591 MB | about 100 | The most exact of the Whisper models and by far the slowest: on an ordinary computer it takes about as long to listen as the recording lasts. |
+
+  In a trial with five minutes of English and five of German, Parakeet
+  got 1 word in 70 and 1 in 30 wrong, Whisper base 1 in 20 and 1 in 10. Any other model for transcribe.cpp works as well — choose
+  **Another file…** in the list of models, or put the file into the
+  `models` folder [next to the index](#where-things-are-kept), which is
+  where downloads go.
+- **Where models come from.** A model is fetched from
+  [huggingface.co/handy-computer](https://huggingface.co/handy-computer),
+  over HTTPS, when you press **Download** and not before; it is one
+  particular file, whose SHA-256 checksum Anything carries, and it is used
+  only if it is that very file. A download that is interrupted — by
+  **Cancel**, by the connection, by quitting — continues where it stopped.
+  The request says which file is wanted and which version of Anything is
+  asking, nothing else; see [New versions](#new-versions) for the only
+  other thing Anything uses the network for. Parakeet is NVIDIA's, under
+  CC BY 4.0; the Whisper models are OpenAI's, under the Apache 2.0 licence
+  (base, small) and the MIT licence (large v3 turbo), as their pages there
+  say.
 - **Everything else comes first.** Listening is slow next to reading: a
   minute of talk takes some seconds on one core. So recordings are listened
   to one at a time, the newest first, on a quarter of the processor's
   cores and at low priority — and only while there is nothing to scan or
   read: the listener checks every half-minute of sound, and stands back
-  when a file has changed. Searching is as fast as ever while it works.
+  when a file has changed. Searching is as fast as ever while it works,
+  and the status bar says which recording it is at and how many are left.
   Stop whenever you like; it carries on at the place in the recording
   where it stopped.
 - **Music is passed over.** Before the model listens, a small detector
@@ -998,33 +1017,51 @@ anything-cli audio off
   silence are not handed to the model, which would otherwise make up
   words for them; a song is over in a second or two. Singing mostly
   counts as music. A large music collection is still gone through once —
-  to spare that, have its folder found by name only:
-  `anything-cli roots add ~/Music --names-only`.
+  to spare that, have its folder found by name only: untick **Contents**
+  next to it under **Settings › Folders**.
 - **What you find.** A recording is found by words that are said in it,
   alone or together with words in its name: `budget ext:m4a`,
-  `content:"fuel cell"`. The result shows the sentence. Where in the
-  recording it is said, Anything does not show yet;
-  `anything-cli extract --times memo.m4a` prints the whole of it with
-  times.
+  `content:"fuel cell"`. The result shows the sentence, and in front of it
+  the time at which it is said: `12:40`. The preview shows everything
+  that was heard, sentence by sentence with the time of each, and says the
+  time of the match you are at. (Anything does not play recordings;
+  `Enter` opens one in your player, where you go to that time.)
 - **Language.** Models that know many languages find out by themselves
-  which is spoken. If yours gets it wrong, say it:
-  `anything-cli audio on --language de` (`auto` leaves it to the model
-  again). A model for one language only needs nothing.
-- **Limits.** The first four hours of a recording are listened to
-  (`--max-minutes`, 0 for no limit). Files under 8 KB are left alone, and
-  so are `wma`, `amr`, MIDI and the sound of video files, which are found
-  by name as before. Recordings that a cloud keeps online are not fetched
-  to be listened to. What a model writes down is what it heard: names and
-  rare words come out wrong now and then, more so with a small model and
-  a bad recording.
+  which is spoken, stretch by stretch. If yours gets it wrong, name the
+  language in the settings; **Automatic** leaves it to the model again.
+  Parakeet needs nothing of the kind.
+- **Limits.** The first four hours of a recording are listened to; the
+  number can be changed, and `all` lifts the limit. Files under 8 KB are
+  left alone, and so are `wma`, `amr`, MIDI and the sound of video files,
+  which are found by name as before. Recordings that a cloud keeps online
+  are not fetched to be listened to. What a model writes down is what it
+  heard: names and rare words come out wrong now and then, more so with a
+  small model and a bad recording.
 - **Another model or language** applies to what is listened to from then
-  on. To have everything listened to again, switch off and on:
-  `anything-cli audio off`, then `audio on` with the new model.
+  on. To have the recordings that were listened to before gone through as
+  well, tick **Listen again to the … recordings that were listened to
+  before** before you save the settings. They are found by what was heard
+  before until each has had its turn.
+- **On a computer that cannot listen** — a processor without AVX2, which
+  means one from before 2013 or so — the settings say so, and recordings
+  are found by name.
+
+From the command line:
+
+```sh
+anything-cli audio on --model ~/Downloads/whisper-base-Q8_0.gguf
+anything-cli audio on --language de --again   # German from now on, and for what was heard before
+anything-cli audio                 # what is being done about recordings
+anything-cli audio off
+anything-cli extract --times memo.m4a          # what is said in one recording, with times
+```
+
+(While the window is open it is the one that keeps the index, and
+listening is switched on and off there.)
 
 What was heard is kept next to the index, so rebuilding the index, meeting
 a copy of the same recording, or switching this off and on again costs no
-second listening. Nothing leaves your computer: no recording, and no word
-of one.
+second listening. No recording leaves your computer, and no word of one.
 
 ### Cloud folders
 
@@ -1474,9 +1511,11 @@ else](#on-a-removable-drive).
 In the index folder, `fetched` holds the copy of the one file from [a
 cloud folder](#cloud-folders) that is being read just then, and nothing
 the rest of the time, and `checked.json` says when each indexed folder was
-last gone through for changes. `models` is where a speech model for
-[recordings](#recordings) is looked for, and `speech` holds what was heard
-in them, with the small model that tells speech from everything else.
+last gone through for changes. `models` is where speech models for
+[recordings](#recordings) are kept — those that Anything fetched, and any
+you put there; a file ending in `.part` is a download that is not
+complete — and `speech` holds what was heard in recordings, with the small
+model that tells speech from everything else.
 
 The index can always be deleted; it is rebuilt on the next start.
 

@@ -174,7 +174,7 @@ pub fn settings_section(ui: &mut Ui, updater: &Updater, palette: &Palette) -> Op
         .on_hover_text(format!(
             "Once a day, Anything asks {} which version is the newest. The request says \
              which version of Anything is asking, and nothing else. It is the only thing \
-             Anything ever sends anywhere. A new version is installed only when you say so.",
+             Anything ever sends by itself. A new version is installed only when you say so.",
             updater.host()
         ))
         .changed()

@@ -16,7 +16,9 @@
 #[cfg(feature = "speech")]
 mod builtin;
 pub mod cache;
+pub mod models;
 pub mod sound;
+pub mod times;
 pub mod voice;
 
 use std::path::{Path, PathBuf};
@@ -111,6 +113,38 @@ fn models_in(dir: &Path) -> Vec<PathBuf> {
     models
 }
 
+/// The file that the configuration means by `name`: a name without a
+/// folder is a model in the models folder, so that an index that is
+/// carried about (see [`crate::config::portable_folder`]) finds its model wherever
+/// it is; anything else is the path of a file.
+pub fn named_model(name: &str, paths: &DataPaths) -> PathBuf {
+    let path = Path::new(name);
+    let bare = path.components().count() == 1
+        && matches!(
+            path.components().next(),
+            Some(std::path::Component::Normal(_))
+        );
+    if bare {
+        paths.models_dir().join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Why this program cannot listen to anything on this computer, whatever
+/// model it is given: it was built without the speech engine, or the
+/// processor is too old for it. `None`: it can.
+pub fn engine_problem() -> Option<String> {
+    #[cfg(feature = "speech")]
+    {
+        builtin::usable().err()
+    }
+    #[cfg(not(feature = "speech"))]
+    {
+        Some(NOT_BUILT_IN.to_string())
+    }
+}
+
 impl Transcriber {
     /// The speech engine of the program with the model the configuration
     /// names, or the one in the models folder.
@@ -139,7 +173,7 @@ impl Transcriber {
                 }
             }
         } else {
-            PathBuf::from(&config.speech_model)
+            named_model(&config.speech_model, paths)
         };
         Transcriber::with_model(&model, paths)
     }
@@ -169,7 +203,10 @@ impl Transcriber {
                     voice,
                 },
                 // Another file of the same name is another model.
-                identity: format!("{}:{}", name.to_lowercase(), metadata.len()),
+                // The 2 is for what this program remembers of a piece:
+                // with version 0.15 that is the times of its sentences as
+                // well, which what was remembered before does not have.
+                identity: format!("{}:{}:2", name.to_lowercase(), metadata.len()),
                 name,
             })
         }
@@ -251,7 +288,9 @@ impl Transcriber {
     }
 
     /// What is said in `samples` (mono, [`sound::RATE`] to the second, one
-    /// piece), in this process. A panic in the transcriber is an error.
+    /// piece), in this process: one line of text, with the times of its
+    /// sentences in it where the model says them ([`times::lines`] takes
+    /// it apart). A panic in the transcriber is an error.
     pub(crate) fn transcribe(
         &self,
         samples: &[f32],
@@ -269,13 +308,21 @@ impl Transcriber {
                     let _ = threads;
                     Err(ExtractError::Unavailable(NOT_BUILT_IN.to_string()))
                 }
+                // A transcriber of the program's own says what it heard,
+                // and not when.
                 Backend::Host(host) => host
                     .0
                     .transcribe(samples, language)
+                    .map(|heard| vec![(0, heard)])
                     .map_err(ExtractError::Parse),
             }))
             .unwrap_or_else(|payload| Err(ExtractError::Panic(panic_message(payload))))?;
-        Ok(spoken(&heard))
+        let lines: Vec<(u32, String)> = heard
+            .into_iter()
+            .map(|(ms, line)| (ms, spoken(&line)))
+            .filter(|(_, line)| !line.is_empty())
+            .collect();
+        Ok(times::join(&lines))
     }
 }
 
@@ -309,8 +356,9 @@ pub(crate) fn spoken(heard: &str) -> String {
 pub fn how_to_get_one(paths: &DataPaths) -> String {
     if cfg!(feature = "speech") {
         format!(
-            "Put a speech model (a GGUF file for transcribe.cpp: Whisper, Parakeet and others, \
-             from https://huggingface.co/handy-computer) into {}, or name one with \
+            "The window fetches one when asked to: Settings, Indexing. Or put a speech model \
+             (a GGUF file for transcribe.cpp: Whisper, Parakeet and others, from \
+             https://huggingface.co/handy-computer) into {}, or name one with \
              `anything-cli audio on --model <file>`.",
             paths.models_dir().display()
         )
@@ -333,14 +381,32 @@ pub struct Heard {
 }
 
 impl Heard {
-    /// As it goes into the index: a line for every piece.
+    /// What is said, a line for every piece.
     pub fn text(&self) -> String {
         let mut text = String::new();
         for (_, words) in &self.pieces {
-            text.push_str(words);
+            for (i, (_, line)) in times::lines(words).into_iter().enumerate() {
+                if i > 0 {
+                    text.push(' ');
+                }
+                text.push_str(line);
+            }
             text.push('\n');
         }
         text
+    }
+
+    /// What is said, a line for every sentence or so, each with the
+    /// millisecond of the recording at which it begins.
+    pub fn lines(&self) -> Vec<(u64, &str)> {
+        self.pieces
+            .iter()
+            .flat_map(|(piece, words)| {
+                times::lines(words)
+                    .into_iter()
+                    .map(|(ms, line)| (u64::from(piece.start_ms) + u64::from(ms), line))
+            })
+            .collect()
     }
 }
 
@@ -469,6 +535,23 @@ mod tests {
         };
         let missing = Transcriber::find(&named, &paths).unwrap_err();
         assert!(missing.0.contains("is not there"), "{missing}");
+        // A name without a folder is looked for in the models folder.
+        let bare = Config {
+            speech_model: "gone.gguf".into(),
+            ..Config::default()
+        };
+        let missing = Transcriber::find(&bare, &paths).unwrap_err();
+        let expected = paths.models_dir().join("gone.gguf");
+        assert!(
+            missing.0.contains(&expected.display().to_string()),
+            "{missing}"
+        );
+        assert_eq!(named_model("gone.gguf", &paths), expected);
+        assert_eq!(
+            named_model("sub/gone.gguf", &paths),
+            PathBuf::from("sub/gone.gguf")
+        );
+        assert_eq!(named_model("..", &paths), PathBuf::from(".."));
         // Two to choose from, and nobody chose.
         std::fs::create_dir_all(paths.models_dir()).unwrap();
         for name in ["a.gguf", "b.GGUF", "notes.txt"] {

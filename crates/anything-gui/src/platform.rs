@@ -671,6 +671,20 @@ pub fn pick_folder(title: &str, start: Option<&str>) -> Option<String> {
         .and_then(|path| path.to_str().map(str::to_string))
 }
 
+/// Ask the user for a speech model, a GGUF file, with the native dialog.
+/// Blocks; call it from a background thread.
+pub fn pick_model(title: &str, start: Option<&str>) -> Option<String> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Speech models (GGUF)", &["gguf"]);
+    if let Some(start) = start {
+        dialog = dialog.set_directory(start);
+    }
+    dialog
+        .pick_file()
+        .and_then(|path| path.to_str().map(str::to_string))
+}
+
 /// Folders worth offering on first start: (label, path).
 pub fn suggested_folders() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();

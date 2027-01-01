@@ -195,6 +195,12 @@ enum AudioAction {
         /// limit
         #[arg(long, value_name = "MINUTES")]
         max_minutes: Option<u32>,
+        /// Go through the recordings that were listened to before as
+        /// well: another model or language otherwise applies only to
+        /// what is listened to from now on. What this model has heard
+        /// already is remembered and not listened to again
+        #[arg(long)]
+        again: bool,
     },
     /// Listen to nothing any more. What was heard is remembered, and
     /// found again when this is switched back on
@@ -1140,15 +1146,23 @@ fn cmd_audio(paths: DataPaths, action: Option<AudioAction>) -> CmdResult {
     let data_paths = paths.clone();
     let engine = open(paths, false, false)?;
     if engine.is_read_only() {
-        return Err(OWNED_ELSEWHERE.into());
+        return Err(
+            "the index is in use by another running instance of Anything, which keeps it up \
+             to date; listening to recordings is switched on and off there (in the window: \
+             Settings, Indexing)"
+                .into(),
+        );
     }
     let mut config = engine.config();
+    let mut hear_again = false;
     match action {
         AudioAction::On {
             model,
             language,
             max_minutes,
+            again,
         } => {
+            hear_again = again;
             if let Some(model) = model {
                 let model = std::path::absolute(&model)
                     .map_err(|e| format!("--model {}: {e}", model.display()))?;
@@ -1185,6 +1199,9 @@ fn cmd_audio(paths: DataPaths, action: Option<AudioAction>) -> CmdResult {
         }
     }
     engine.set_config(config).map_err(|e| e.to_string())?;
+    if hear_again {
+        engine.hear_again();
+    }
     let interrupted = install_interrupt_flag();
     follow_progress(&engine, &interrupted);
     let was_interrupted = interrupted.load(Ordering::Relaxed);
@@ -1694,6 +1711,8 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
             // page each is on.
             let mut lines = Vec::new();
             let mut pages: Vec<Option<usize>> = Vec::new();
+            // For a recording: the second of it at which each is said.
+            let mut times: Vec<Option<u32>> = Vec::new();
             if hit.content_match() && args.max_lines > 0 && !paths_only {
                 if let Some(p) = engine.preview(&results.plan, hit.id, 8 << 20, 2000) {
                     lines = match_lines(&p.text, &p.highlights, args.max_lines, 240);
@@ -1702,6 +1721,7 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
                         .iter()
                         .map(|line| paged.then(|| p.page_at(line.start)))
                         .collect();
+                    times = lines.iter().map(|line| p.seconds_at(line.start)).collect();
                 }
             }
             if args.json {
@@ -1715,13 +1735,16 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
                     "score": hit.score,
                     "name_match": hit.name_match(),
                     "content_match": hit.content_match(),
-                    "lines": lines.iter().zip(&pages).map(|(l, page)| {
+                    "lines": lines.iter().zip(&pages).zip(&times).map(|((l, page), seconds)| {
                         let mut line = serde_json::json!({
                             "line": l.number,
                             "text": l.text,
                         });
                         if let Some(page) = page {
                             line["page"] = serde_json::json!(page);
+                        }
+                        if let Some(seconds) = seconds {
+                            line["seconds"] = serde_json::json!(seconds);
                         }
                         line
                     }).collect::<Vec<_>>(),
@@ -1758,12 +1781,13 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
             };
             write_marked(out, &info.name, &marks, palette.name, palette.hit)?;
             writeln!(out)?;
-            for (line, page) in lines.iter().zip(&pages) {
+            for ((line, page), seconds) in lines.iter().zip(&pages).zip(&times) {
                 // Where in the document: the page for those that have
-                // pages, the line for the rest.
-                let place = match page {
-                    Some(page) => format!("p. {page}"),
-                    None => line.number.to_string(),
+                // pages, the time for a recording, the line for the rest.
+                let place = match (page, seconds) {
+                    (Some(page), _) => format!("p. {page}"),
+                    (None, Some(seconds)) => speech::clock(u64::from(*seconds) * 1000),
+                    (None, None) => line.number.to_string(),
                 };
                 write!(
                     out,
@@ -1844,15 +1868,25 @@ fn extract_recording(paths: &DataPaths, file: &Path, max_bytes: usize, times: bo
     })?;
     let mut out = std::io::stdout().lock();
     let mut written = 0;
-    for (piece, words) in &heard.pieces {
+    // With times a line for every sentence or so, as far as the model
+    // says where they begin; without, a line for every stretch of talk.
+    let lines: Vec<String> = if times {
+        heard
+            .lines()
+            .into_iter()
+            .map(|(ms, line)| format!("[{}] {line}\n", speech::clock(ms)))
+            .collect()
+    } else {
+        heard
+            .text()
+            .split_inclusive('\n')
+            .map(str::to_string)
+            .collect()
+    };
+    for line in lines {
         if written >= max_bytes {
             break;
         }
-        let line = if times {
-            format!("[{}] {words}\n", speech::clock(piece.start_ms as u64))
-        } else {
-            format!("{words}\n")
-        };
         written += line.len();
         let _ = out.write_all(line.as_bytes());
     }
