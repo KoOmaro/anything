@@ -1,6 +1,6 @@
 # What changed
 
-## Unreleased
+## 0.15.0
 
 - **Recordings have their place in the window.** What is said in
   recordings could be searched since 0.14.0, and had to be switched on
