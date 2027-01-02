@@ -272,6 +272,11 @@ jobs:
       - name: Cutting and pasting files on a Mac
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: scripts/clipboard/mac-test.sh "$RUNNER_TEMP/Applications/Anything.app" "$RUNNER_TEMP/mac"
+      # Told to quit while it is busy with a large index, the application
+      # is gone at once, and leaves an index that it takes up again.
+      - name: Quitting in the middle of indexing on a Mac
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: scripts/quit/quit-test.sh "$RUNNER_TEMP/Applications/Anything.app" "$RUNNER_TEMP/mac/quit"
       # The same on Linux, where there are two window systems, on screens
       # that nobody sees: under X11 the program speaks the drag protocol
       # itself, under Wayland the compositor (sway here) carries the drag.
@@ -297,6 +302,17 @@ jobs:
             sway grim jq wtype wl-clipboard
           cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
           scripts/linux/window-test.sh target/debug "$RUNNER_TEMP/drag/window"
+      # Told to quit while it is busy with a large index, the program is
+      # gone at once, and leaves an index that it takes up again. (What it
+      # wrote down is kept with the pictures of the drags.)
+      - name: Quitting in the middle of indexing on Linux
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          sudo apt-get install -y -q --no-install-recommends \
+            xvfb libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libegl1 libgles2 libvulkan1 mesa-vulkan-drivers \
+            libxkbcommon-x11-0
+          cargo build --locked --config .github/cargo-ci.toml -p anything -p anything-cli
+          scripts/quit/quit-test.sh target/debug "$RUNNER_TEMP/drag/quit"
       # Files cut in the window and pasted in the file managers of Linux
       # desktops, each of which reads the clipboard in its own way: those
       # of GNOME, Cinnamon, Xfce, LXDE and KDE under X11, and one under

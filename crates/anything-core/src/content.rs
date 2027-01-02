@@ -669,13 +669,41 @@ impl ContentIndex {
         Ok(self.reader.reload()?)
     }
 
-    /// Release the writer, waiting for background merges to finish.
+    /// Release the writer, waiting for background merges to finish. They
+    /// take as long as the index is large: for an index that is to be left
+    /// in good order, and not for a program that has been told to end
+    /// (see [`Self::leave_write`]).
     pub fn end_write(&self) -> Result<()> {
         let writer = self.writer.write().take();
         if let Some(writer) = writer {
             writer.wait_merging_threads()?;
         }
         Ok(())
+    }
+
+    /// Release the writer at once. Merges that are under way are given up:
+    /// what they have written so far is of no index and of no harm, and
+    /// the segments they were merging are there as before. The next writer
+    /// takes them up again (see [`Self::resume_write`]). What was added and
+    /// not committed is lost.
+    pub fn leave_write(&self) {
+        // Dropped, the writer tells its merges that nobody waits for them,
+        // and lets go of the lock on the folder.
+        drop(self.writer.write().take());
+    }
+
+    /// Take up what a writer before this one left undone (see
+    /// [`Self::leave_write`], and a program that ended without a word):
+    /// the files of merges that were never finished are removed, and the
+    /// segments are merged as far as they should be. tantivy does both
+    /// when something is committed, and only then; so nothing is.
+    pub fn resume_write(&self) -> Result<()> {
+        self.commit()
+    }
+
+    /// How many segments the index is made of: fewer after a merge.
+    pub fn num_segments(&self) -> usize {
+        self.reader.searcher().segment_readers().len()
     }
 
     // -- reading ------------------------------------------------------------
@@ -1328,6 +1356,116 @@ mod tests {
         let plan = ContentPlan::compile(&parse("budget -rent", &options, NOW), &options);
         let cancel = AtomicBool::new(false);
         assert_eq!(index.excluded_ids(&plan, &cancel).unwrap(), [4]);
+    }
+
+    /// An index of eight segments, which is as many as are merged into
+    /// one, with the merge of them begun and held where it is.
+    fn merging() -> (tempfile::TempDir, ContentIndex) {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = ContentIndex::open(&tmp.path().join("content")).unwrap();
+        index.begin_write(1, 32 << 20).unwrap();
+        index.faults().hold_merges(true);
+        for id in 0..8 {
+            index
+                .add(id, "note.txt", "/notes", "what is written in the note")
+                .unwrap();
+            index.commit().unwrap();
+        }
+        let begun = std::time::Instant::now();
+        while index.faults().held() == 0 {
+            assert!(begun.elapsed().as_secs() < 30, "no merge was begun");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(index.num_segments(), 8);
+        (tmp, index)
+    }
+
+    /// The segments that the files in the folder of the index belong to.
+    fn segments_on_disk(index: &ContentIndex) -> std::collections::BTreeSet<String> {
+        std::fs::read_dir(index.dir())
+            .unwrap()
+            .flatten()
+            .filter_map(|file| {
+                let name = file.file_name().to_string_lossy().into_owned();
+                let (segment, _) = name.split_once('.')?;
+                (segment.len() == 32).then(|| segment.to_string())
+            })
+            .collect()
+    }
+
+    /// Wait until nothing is written to the folder of the index any more.
+    fn settle(index: &ContentIndex) {
+        let look = || {
+            let mut files: Vec<(std::ffi::OsString, u64)> = std::fs::read_dir(index.dir())
+                .unwrap()
+                .flatten()
+                .map(|file| (file.file_name(), file.metadata().map_or(0, |m| m.len())))
+                .collect();
+            files.sort();
+            files
+        };
+        let mut before = look();
+        let mut unchanged = 0;
+        while unchanged < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let now = look();
+            unchanged = if now == before { unchanged + 1 } else { 0 };
+            before = now;
+        }
+    }
+
+    #[test]
+    fn a_writer_is_let_go_of_without_waiting_for_its_merges() {
+        let (_tmp, index) = merging();
+        let index = std::sync::Arc::new(index);
+        let (done, left) = std::sync::mpsc::channel();
+        let leaving = index.clone();
+        std::thread::spawn(move || {
+            leaving.leave_write();
+            let _ = done.send(());
+        });
+        // The merge does not move, and would not for as long as this waits.
+        let in_time = left
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .is_ok();
+        index.faults().hold_merges(false);
+        assert!(in_time, "letting go of the writer waited for a merge");
+        assert!(!index.is_writable());
+        // Nothing is lost by it: what was committed is there, as it was.
+        index.reload().unwrap();
+        assert_eq!(index.num_docs(), 8);
+        assert_eq!(index.num_segments(), 8);
+        assert_eq!(contents(&index, "written"), [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn what_a_merge_that_was_given_up_left_behind_is_taken_up_by_the_next_writer() {
+        let (_tmp, index) = merging();
+        index.leave_write();
+        // The merge goes on to its end by itself, and what it wrote is
+        // no part of the index: nobody takes it.
+        index.faults().hold_merges(false);
+        settle(&index);
+        index.reload().unwrap();
+        assert_eq!(index.num_segments(), 8);
+        assert!(
+            segments_on_disk(&index).len() > 8,
+            "the merge that was given up has written nothing"
+        );
+
+        index.begin_write(1, 32 << 20).unwrap();
+        index.resume_write().unwrap();
+        // This time it is waited for.
+        index.end_write().unwrap();
+        index.reload().unwrap();
+        assert_eq!(index.num_segments(), 1, "the segments were not merged");
+        assert_eq!(index.num_docs(), 8);
+        assert_eq!(contents(&index, "written"), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            segments_on_disk(&index).len(),
+            1,
+            "files of segments that are no part of the index were left"
+        );
     }
 
     #[test]

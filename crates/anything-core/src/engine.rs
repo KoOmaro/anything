@@ -88,7 +88,7 @@ use crate::walk::{
     default_walk_threads, is_hidden_name, read_listing, system_time_ns, walk, Listing, WalkOptions,
 };
 use crate::watch::{FsEvents, FsWatcher, PER_DIRECTORY};
-use crate::worker::Extractor;
+use crate::worker::{Extractor, Workers};
 
 /// Changes reported by the file watcher are applied after this delay, so
 /// that bursts are handled in one go.
@@ -449,7 +449,10 @@ enum Command {
     /// Every recording is to be gone through again.
     HearAgain,
     Fs(FsEvents),
-    Shutdown,
+    /// `merged`: the index is left merged, however long that takes.
+    Shutdown {
+        merged: bool,
+    },
 }
 
 struct Shared {
@@ -474,6 +477,12 @@ struct Shared {
     /// [`crate::place`]). An engine that only reads has them in mind and
     /// nowhere else, and needs them again for every table it loads.
     followed: Vec<(String, String)>,
+    /// The program has been told to end (see [`Engine::stop_within`]):
+    /// nothing is begun any more, and what the lanes answer from now on
+    /// says nothing about their documents.
+    ending: AtomicBool,
+    /// The processes that read documents for this engine.
+    workers: Workers,
 }
 
 /// Whether the engine is busy: what `Engine::wait_idle` waits for.
@@ -702,6 +711,8 @@ impl Engine {
             usage: Mutex::new(usage.map(|(usage, _)| usage)),
             checked: Mutex::new(checked),
             followed: carried.followed,
+            ending: AtomicBool::new(false),
+            workers: Workers::new(),
         });
         let mut engine = Engine {
             shared: shared.clone(),
@@ -1052,14 +1063,69 @@ impl Engine {
         Ok(())
     }
 
-    /// Stop background work and flush everything to disk.
+    /// Stop background work and write everything to disk. What was read
+    /// is saved, however long that takes: a few seconds in the middle of
+    /// indexing. Merges of the content index that are under way are not
+    /// waited for: the next engine that writes to the index takes them up
+    /// again.
     pub fn shutdown(&self) {
+        self.close(false);
+    }
+
+    /// Like [`Self::shutdown`], and the content index is left merged as
+    /// far as it should be, for those who will only read it. That takes
+    /// as long as the index is large: minutes, after a first run over a
+    /// large folder.
+    pub fn shutdown_merged(&self) {
+        self.close(true);
+    }
+
+    fn close(&self, merged: bool) {
         if let Some(tx) = &self.commands {
-            let _ = tx.send(Command::Shutdown);
+            let _ = tx.send(Command::Shutdown { merged });
         }
         if let Some(handle) = self.thread.lock().take() {
             let _ = handle.join();
         }
+    }
+
+    /// End now: for a program that has been told to quit, which is to be
+    /// gone at once whatever the engine is in the middle of.
+    ///
+    /// Nothing is begun any more, the processes that read documents are
+    /// ended where they are, and what was read is saved if that can be
+    /// done within `limit`. `false`: it could not, and the engine is still
+    /// writing. The program can end all the same. What is on disk is in
+    /// order at every moment, as it has to be for a computer that loses
+    /// its power; only what was read in the last seconds is read again
+    /// the next time.
+    pub fn stop_within(&self, limit: Duration) -> bool {
+        let asked = Instant::now();
+        // In this order: whatever a worker that is ended here leaves
+        // unanswered is no failure of its document (see
+        // `Coordinator::handle_result`).
+        self.shared.ending.store(true, Ordering::SeqCst);
+        self.shared.workers.end();
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(Command::Shutdown { merged: false });
+        }
+        let Some(handle) = self.thread.lock().take() else {
+            return true;
+        };
+        while !handle.is_finished() {
+            if asked.elapsed() >= limit {
+                // Left to itself: it ends with the program, or when it
+                // has written what it is writing.
+                log::info!(
+                    "the index is still being written to, {:.1?} after it was told to stop",
+                    asked.elapsed()
+                );
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = handle.join();
+        true
     }
 }
 
@@ -1653,20 +1719,26 @@ fn not_here(cloud: &dyn CloudFiles, job: &Job) -> Option<ExtractError> {
         .then(|| io::Error::other("the contents are not on this computer").into())
 }
 
-fn spawn_pool(threads: usize, worker_exe: Option<PathBuf>, cloud: Arc<dyn CloudFiles>) -> Pool {
+fn spawn_pool(
+    threads: usize,
+    worker_exe: Option<PathBuf>,
+    workers: &Workers,
+    cloud: Arc<dyn CloudFiles>,
+) -> Pool {
     let (job_tx, job_rx) = bounded::<Job>(threads * 2);
     let (result_tx, result_rx) = bounded::<JobResult>(threads * 2);
     for i in 0..threads {
         let job_rx = job_rx.clone();
         let result_tx = result_tx.clone();
         let exe = worker_exe.clone();
+        let workers = workers.clone();
         let cloud = cloud.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("extract-{i}"))
             // Room for in-process parsing of deeply nested documents.
             .stack_size(64 << 20)
             .spawn(move || {
-                let mut extractor = Extractor::new(exe);
+                let mut extractor = Extractor::among(exe, &workers);
                 let options = ExtractOptions::default();
                 for job in job_rx {
                     let outcome = Outcome::Text(match not_here(cloud.as_ref(), &job) {
@@ -1692,6 +1764,7 @@ fn spawn_pool(threads: usize, worker_exe: Option<PathBuf>, cloud: Arc<dyn CloudF
 fn spawn_readers(
     threads: usize,
     worker_exe: Option<PathBuf>,
+    workers: &Workers,
     reader: Arc<Reader>,
     cloud: Arc<dyn CloudFiles>,
 ) -> ReaderPool {
@@ -1703,6 +1776,7 @@ fn spawn_readers(
         let job_rx = job_rx.clone();
         let result_tx = result_tx.clone();
         let exe = worker_exe.clone();
+        let workers = workers.clone();
         let reader = reader.clone();
         let cloud = cloud.clone();
         let spawned = std::thread::Builder::new()
@@ -1710,7 +1784,7 @@ fn spawn_readers(
             // Room for drawing pages in-process.
             .stack_size(64 << 20)
             .spawn(move || {
-                let mut extractor = Extractor::new(exe);
+                let mut extractor = Extractor::among(exe, &workers);
                 for job in job_rx {
                     let outcome = if reader.called_off.load(Ordering::Relaxed) {
                         Outcome::CalledOff
@@ -1864,6 +1938,7 @@ fn spawn_fetchers(
     cloud: Arc<dyn CloudFiles>,
     dir: PathBuf,
     worker_exe: Option<PathBuf>,
+    workers: Workers,
     progress: Arc<FetchProgress>,
 ) -> FetchPool {
     // One job at a time (see `feed_fetchers`).
@@ -1884,7 +1959,7 @@ fn spawn_fetchers(
             fetcher.cloud.prepare_thread();
             // What a run that ended in the middle left behind.
             cloud::recover_once(fetcher.cloud.as_ref(), &fetcher.dir);
-            let mut extractor = Extractor::new(worker_exe);
+            let mut extractor = Extractor::among(worker_exe, &workers);
             for FetchJob { job, reader } in job_rx {
                 let outcome = if fetcher.called_off.load(Ordering::Relaxed) {
                     Outcome::Fetched(Err(FetchError::CalledOff))
@@ -2028,6 +2103,7 @@ fn fetch_document(
 
 fn spawn_listener(
     worker_exe: Option<PathBuf>,
+    workers: Workers,
     listener: Arc<Listener>,
     cloud: Arc<dyn CloudFiles>,
 ) -> ListenerPool {
@@ -2040,7 +2116,7 @@ fn spawn_listener(
         .name("listen".into())
         .spawn(move || {
             let listener = on_thread;
-            let mut extractor = Extractor::new(worker_exe);
+            let mut extractor = Extractor::among(worker_exe, &workers);
             for job in job_rx {
                 let outcome = if listener.called_off.load(Ordering::Relaxed) {
                     Outcome::CalledOff
@@ -2333,7 +2409,14 @@ impl Coordinator {
         let _stopped = Stopped(self.shared.clone());
 
         self.startup();
+        // Whether whoever ends this wants the index left merged.
+        let mut merged = false;
         loop {
+            // Told to end in a hurry: nothing more is begun, and the
+            // request itself need not be waited for.
+            if self.shared.ending.load(Ordering::Relaxed) {
+                break;
+            }
             let never_listing = never();
             let never_result = never();
             let listings = self.scan.as_ref().map(|s| s.listings.clone());
@@ -2354,9 +2437,10 @@ impl Coordinator {
             };
             select! {
                 recv(self.commands) -> command => match command {
-                    Ok(Command::Shutdown) | Err(_) => break,
+                    Err(_) => break,
                     Ok(command) => {
-                        if self.handle_commands(command) {
+                        if let Some(ending) = self.handle_commands(command) {
+                            merged = ending;
                             break;
                         }
                     }
@@ -2392,7 +2476,7 @@ impl Coordinator {
             }
             self.housekeeping();
         }
-        self.shutdown();
+        self.shutdown(merged);
     }
 
     /// Scanning, or the first lane at work: everything but text
@@ -2460,6 +2544,11 @@ impl Coordinator {
     fn startup(&mut self) {
         if self.table_loaded {
             self.saved_next_id = Some(self.shared.table.read().next_id());
+        }
+        // What the run before this one left undone when it was told to
+        // end: merges, and the files of those that were under way.
+        if let Err(e) = self.shared.content.resume_write() {
+            log::warn!("the content index could not be taken up where it was left: {e}");
         }
         self.reconcile_content();
         self.apply_config(false);
@@ -2700,6 +2789,7 @@ impl Coordinator {
             self.pool = Some(spawn_pool(
                 threads,
                 self.worker_exe.clone(),
+                &self.shared.workers,
                 self.cloud.clone(),
             ));
             self.need_refill = true;
@@ -2817,6 +2907,7 @@ impl Coordinator {
                 self.cloud.clone(),
                 self.shared.paths.fetch_dir(),
                 self.worker_exe.clone(),
+                self.shared.workers.clone(),
                 self.fetch_progress.clone(),
             ));
         }
@@ -2839,22 +2930,36 @@ impl Coordinator {
     /// fetched a moment to go back to the cloud. (One that does not make
     /// it goes back when the engine is next opened.)
     fn stop_fetchers(&mut self, farewell: bool) {
-        if let Some(mut pool) = self.fetchers.take() {
+        let thread = self.call_off_fetchers();
+        if farewell {
+            Self::see_off(&thread);
+        }
+    }
+
+    /// Stop fetching. The thread that did it is handed out: it ends after
+    /// the file it is at (see [`Self::see_off`]).
+    fn call_off_fetchers(&mut self) -> Option<JoinHandle<()>> {
+        let thread = self.fetchers.take().and_then(|mut pool| {
             pool.called_off.store(true, Ordering::Relaxed);
-            let thread = pool.thread.take();
             // Without anybody to send jobs, the thread ends after the
             // file it is at.
-            drop(pool);
-            if let (true, Some(thread)) = (farewell, thread) {
-                let asked = Instant::now();
-                while !thread.is_finished() && asked.elapsed() < FETCH_FAREWELL {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
+            pool.thread.take()
+        });
         self.fetch_queue.clear();
         self.being_fetched.clear();
         *self.fetch_progress.current.lock() = None;
+        thread
+    }
+
+    /// Give the file that is being fetched a moment to go back to the
+    /// cloud.
+    fn see_off(thread: &Option<JoinHandle<()>>) {
+        if let Some(thread) = thread {
+            let asked = Instant::now();
+            while !thread.is_finished() && asked.elapsed() < FETCH_FAREWELL {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     fn stop_pool(&mut self) {
@@ -2926,6 +3031,7 @@ impl Coordinator {
         self.readers = Some(spawn_readers(
             threads,
             self.worker_exe.clone(),
+            &self.shared.workers,
             reader,
             self.cloud.clone(),
         ));
@@ -3057,6 +3163,7 @@ impl Coordinator {
         });
         self.listeners = Some(spawn_listener(
             self.worker_exe.clone(),
+            self.shared.workers.clone(),
             listener,
             self.cloud.clone(),
         ));
@@ -3157,13 +3264,14 @@ impl Coordinator {
         self.scan_queue.push_back(ScanTask::Root { path, may_ask });
     }
 
-    /// Returns true when a shutdown was requested.
-    fn handle_commands(&mut self, first: Command) -> bool {
+    /// `Some` when a shutdown was requested: whether the index is to be
+    /// left merged.
+    fn handle_commands(&mut self, first: Command) -> Option<bool> {
         let mut next = Some(first);
         let mut handled = 0;
         while let Some(command) = next.take() {
             match command {
-                Command::Shutdown => return true,
+                Command::Shutdown { merged } => return Some(merged),
                 Command::Reconfigure => {
                     self.apply_config(true);
                     self.command_applied();
@@ -3192,7 +3300,7 @@ impl Coordinator {
                 next = self.commands.try_recv().ok();
             }
         }
-        false
+        None
     }
 
     /// A command from `Engine::send` has been dealt with. Whoever waits for
@@ -3935,6 +4043,12 @@ impl Coordinator {
     }
 
     fn handle_result(&mut self, JobResult { job, outcome }: JobResult) {
+        // Told to end: the workers are ended in the middle of their
+        // documents, and what comes back from now on would be taken for
+        // documents that cannot be read. They are read the next time.
+        if self.shared.ending.load(Ordering::SeqCst) {
+            return;
+        }
         match outcome {
             Outcome::Text(result) => self.text_result(job, result),
             Outcome::Read(result) => self.reading_result(job, result),
@@ -4813,7 +4927,12 @@ impl Coordinator {
         None
     }
 
-    fn shutdown(&mut self) {
+    /// `merged`: the content index is left merged, however long it takes.
+    fn shutdown(&mut self, merged: bool) {
+        let asked = Instant::now();
+        // The program is to be gone: what is quick and matters comes
+        // first, and nothing is waited for that can be done the next time.
+        let hurry = self.shared.ending.load(Ordering::Relaxed);
         if let Some(scan) = self.scan.take() {
             scan.cancel.store(true, Ordering::Relaxed);
         }
@@ -4822,15 +4941,48 @@ impl Coordinator {
         self.pool = None;
         self.stop_readers();
         self.stop_listeners();
-        self.stop_fetchers(true);
+        let fetching = self.call_off_fetchers();
+        // Nobody listens to the lanes any more, so whatever a worker
+        // process is in the middle of is for nothing: a page or a piece of
+        // a recording that it would be at for minutes, with the program
+        // gone. (The thread that fetches does without its worker, too.)
+        self.shared.workers.end();
+        if !hurry {
+            Self::see_off(&fetching);
+        }
+        let stopped = asked.elapsed();
+        if hurry && (self.table_dirty || self.checked_dirty) {
+            // What the folders were found to hold, before what takes
+            // longer: whoever told the engine to end may not wait for it.
+            self.save_table();
+        }
         if !self.content_broken && (!self.marks.is_empty() || self.deletes_pending) {
             self.commit();
         }
         if self.table_dirty || self.checked_dirty || self.saved_next_id.is_none() {
             self.save_table();
         }
-        if let Err(e) = self.shared.content.end_write() {
-            log::warn!("closing the content index: {e}");
+        let saved = asked.elapsed();
+        if merged && !hurry {
+            if let Err(e) = self.shared.content.end_write() {
+                log::warn!("closing the content index: {e}");
+            }
+        } else {
+            self.shared.content.leave_write();
+        }
+        // Said with the times, for whoever wonders where an ending that
+        // took long spent them.
+        log::info!(
+            "the index is closed: {:.1?} to stop reading, {:.1?} to save what was read, \
+             {:.1?} to close the content index",
+            stopped,
+            saved - stopped,
+            asked.elapsed() - saved
+        );
+        if hurry {
+            // Everything is saved: if whoever ends this still waits, the
+            // file that is being fetched gets its moment after all.
+            Self::see_off(&fetching);
         }
         self.shared.activity.stopped();
     }

@@ -678,6 +678,30 @@ fn print_online_summary(status: &Status, config: &Config) {
     }
 }
 
+/// How long a command that is interrupted gives the index to save what
+/// was read since it was last saved, before it ends without.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
+
+/// Close the index at the end of a command that brought it up to date.
+///
+/// A command that ran to its end leaves the index merged, for the searches
+/// to come: that can take a while after a first run over a large folder,
+/// and whoever does not want to wait interrupts it. Interrupted, the
+/// command is to be gone: what was read is saved if that is soon done, and
+/// the merging is left to the next run.
+fn close(engine: &Engine, interrupted: bool) {
+    if !interrupted {
+        engine.shutdown_merged();
+    } else if engine.stop_within(INTERRUPT_GRACE) {
+        println!("interrupted; progress so far is saved");
+    } else {
+        println!(
+            "interrupted; progress is saved up to a moment ago, and what was read since \
+             is read again the next time"
+        );
+    }
+}
+
 /// Show progress until the engine is idle or `stop` is set.
 fn follow_progress(engine: &Engine, stop: &AtomicBool) {
     let tty = std::io::stderr().is_terminal();
@@ -865,11 +889,8 @@ fn cmd_index(
     let interrupted = install_interrupt_flag();
     follow_progress(&engine, &interrupted);
     let was_interrupted = interrupted.load(Ordering::Relaxed);
-    engine.shutdown();
+    close(&engine, was_interrupted);
     let status = engine.status();
-    if was_interrupted {
-        println!("interrupted; progress so far is saved");
-    }
     print_summary(&status, &engine.config(), no_ocr);
     print_speech_summary(&status, &data_paths, no_audio);
     println!("done in {:.1} s", started.elapsed().as_secs_f64());
@@ -927,10 +948,7 @@ fn cmd_rescans(paths: DataPaths, action: Option<RescansAction>) -> CmdResult {
     let interrupted = install_interrupt_flag();
     follow_progress(&engine, &interrupted);
     let was_interrupted = interrupted.load(Ordering::Relaxed);
-    engine.shutdown();
-    if was_interrupted {
-        println!("interrupted; progress so far is saved");
-    }
+    close(&engine, was_interrupted);
     print_summary(&engine.status(), &engine.config(), false);
     Ok(if was_interrupted {
         ExitCode::from(130)
@@ -956,7 +974,8 @@ fn cmd_watch(paths: DataPaths) -> CmdResult {
         follow_progress(&engine, &interrupted);
         std::thread::sleep(Duration::from_millis(200));
     }
-    engine.shutdown();
+    // Stopped by hand: gone at once, and nothing is said about it.
+    engine.stop_within(INTERRUPT_GRACE);
     print_summary(&engine.status(), &engine.config(), false);
     Ok(ExitCode::SUCCESS)
 }
@@ -1205,10 +1224,7 @@ fn cmd_audio(paths: DataPaths, action: Option<AudioAction>) -> CmdResult {
     let interrupted = install_interrupt_flag();
     follow_progress(&engine, &interrupted);
     let was_interrupted = interrupted.load(Ordering::Relaxed);
-    engine.shutdown();
-    if was_interrupted {
-        println!("interrupted; progress so far is saved");
-    }
+    close(&engine, was_interrupted);
     let status = engine.status();
     print_summary(&status, &engine.config(), false);
     print_speech_summary(&status, &data_paths, false);
@@ -1297,10 +1313,7 @@ fn cmd_cloud(paths: DataPaths, action: Option<CloudAction>) -> CmdResult {
     let interrupted = install_interrupt_flag();
     follow_progress(&engine, &interrupted);
     let was_interrupted = interrupted.load(Ordering::Relaxed);
-    engine.shutdown();
-    if was_interrupted {
-        println!("interrupted; progress so far is saved");
-    }
+    close(&engine, was_interrupted);
     print_summary(&engine.status(), &engine.config(), false);
     Ok(if was_interrupted {
         ExitCode::from(130)
@@ -1348,7 +1361,7 @@ fn cmd_roots(paths: DataPaths, action: Option<RootsAction>) -> CmdResult {
                 }
             }
             follow_progress(&engine, &interrupted);
-            engine.shutdown();
+            close(&engine, interrupted.load(Ordering::Relaxed));
             print_summary(&engine.status(), &engine.config(), false);
         }
     }
@@ -1391,7 +1404,7 @@ fn cmd_exclude(paths: DataPaths, action: Option<ExcludeAction>) -> CmdResult {
         }
     }
     follow_progress(&engine, &interrupted);
-    engine.shutdown();
+    close(&engine, interrupted.load(Ordering::Relaxed));
     print_summary(&engine.status(), &engine.config(), false);
     match failed {
         Some(message) => Err(message),
